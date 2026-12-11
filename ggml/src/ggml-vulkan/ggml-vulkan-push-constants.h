@@ -73,6 +73,15 @@ struct vk_mat_vec_push_constants {
     uint32_t broadcast3;
 };
 
+// experimental (amd-qwen4-opt): the hyper-connection matvec variants (HC_DOWN, HC_UP_PRE)
+struct vk_mat_vec_hc_push_constants {
+    vk_mat_vec_push_constants base;
+    float hc_scale;
+    float hc_bias;
+    uint32_t hc_n;
+    uint32_t hc_stride;
+};
+
 struct vk_mat_vec_p021_push_constants {
     uint32_t ncols_x;
     uint32_t nrows_x;
@@ -280,6 +289,26 @@ struct vk_op_top_k_mask_push_constants {
     uint32_t nbm1; uint32_t nbm2; uint32_t nbm3;
     uint32_t nbd1; uint32_t nbd2; uint32_t nbd3;
 
+    uint32_t m_offset;
+    uint32_t k_offset;
+    uint32_t s_offset;
+    uint32_t b_offset;
+    uint32_t e_offset;
+    uint32_t d_offset;
+};
+
+// experimental (amd-qwen4-opt): see qsa_sparse_list.comp
+struct vk_op_qsa_list_push_constants {
+    uint32_t n_kv;
+    uint32_t n_top;
+    uint32_t n_pick;
+    uint32_t n_blk;
+    uint32_t n_extra;
+    uint32_t has_score;
+    uint32_t n_list;
+    uint32_t m1;
+    uint32_t nbm1;
+    uint32_t nbd1;
     uint32_t m_offset;
     uint32_t k_offset;
     uint32_t s_offset;
@@ -657,6 +686,14 @@ struct vk_op_topk_radix_push_constants {
     uint32_t n_stream; // QSA only
 };
 
+// experimental (amd-qwen4-opt): topk_chunked.comp (GGML_VK_TOPK_CHUNKED)
+struct vk_op_topk_chunked_push_constants {
+    uint32_t ncols;
+    uint32_t k;
+    uint32_t nrows;
+    uint32_t n_chunks;
+};
+
 struct vk_op_im2col_push_constants {
     uint64_t dst_addr;
     uint32_t batch_offset; uint32_t offset_delta;
@@ -838,6 +875,7 @@ struct vk_op_ssm_conv_push_constants {
     uint32_t nb11;
     uint32_t dst_nb0, dst_nb1, dst_nb2;
     uint32_t nc, ncs, nr, n_t, n_s;
+    uint32_t nb00;
 };
 
 struct vk_op_conv2d_push_constants {

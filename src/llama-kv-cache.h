@@ -248,6 +248,8 @@ public:
     void set_input_k_shift(ggml_tensor * dst) const;
 
     void set_input_attn_mask (const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const;
+    // experimental (amd-qwen4-opt): the causal mask over the dst->ne[0] cells from c0 on, one stream
+    void set_input_attn_mask_window(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t c0) const;
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
 
     // pools of kpool consecutive tokens of a sequence, in the order of their positions, for a pooled indexer (hy_v4_flash)
@@ -465,6 +467,8 @@ public:
 
     void set_input_k_shift   (ggml_tensor * dst) const;
     void set_input_attn_mask (const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const;
+    // experimental (amd-qwen4-opt): the causal mask over the dst->ne[0] cells from c0 on, one stream
+    void set_input_attn_mask_window(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t c0) const;
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
     void set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool_pos, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
             const llama_ubatch * ubatch, uint32_t kpool) const;

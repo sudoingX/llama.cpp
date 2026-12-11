@@ -755,6 +755,11 @@ void process_shaders() {
 #if defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
                 string_to_spv("flash_attn_f32_f16", "flash_attn_cm1.comp",
                     merge_maps(fa_base_dict, {{"Q_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"COOPMAT", "1"}}), fp16, true, false, f16acc);
+                // experimental (amd-qwen4-opt): the output accumulator in f32, for the sparse prefill
+                if (!f16acc) {
+                    string_to_spv("flash_attn_f32_f16_of32", "flash_attn_cm1.comp",
+                        merge_maps(fa_base_dict, {{"Q_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"COOPMAT", "1"}, {"O_F32", "1"}}), fp16, true, false, f16acc);
+                }
 
                 std::map<std::string, std::string> fa_flip_dict = fa_base_dict;
                 fa_flip_dict.erase("DATA_A_IQ4_NL");
@@ -842,6 +847,16 @@ void process_shaders() {
         string_to_spv("mul_mat_vec_id_" + tname + "_f32_f32", shader, merge_maps(base_dict, {{"MUL_MAT_ID", "1"}, {data_a_key, "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}}));
         string_to_spv("mul_mat_vec_id_" + tname + "_f32_f32_subgroup", shader, merge_maps(base_dict, {{"MUL_MAT_ID", "1"}, {data_a_key, "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}}));
         string_to_spv("mul_mat_vec_id_" + tname + "_f32_f32_subgroup_no_shmem", shader, merge_maps(base_dict, {{"MUL_MAT_ID", "1"}, {data_a_key, "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
+        // experimental (amd-qwen4-opt): hyper-connection matvecs with the elementwise ops after them as the epilogue
+        if (tname == "q8_0" || tname == "q4_0") {
+            string_to_spv("mul_mat_vec_hc_down_" + tname + "_f32", shader, merge_maps(base_dict, {{data_a_key, "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}, {"HC_DOWN", "1"}}));
+            string_to_spv("mul_mat_vec_hc_up_pre_" + tname + "_f32", "mul_mat_vec_hc_up_pre.comp", merge_maps(base_dict, {{data_a_key, "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}, {"HC_UP_PRE", "1"}}));
+        }
+        // experimental (amd-qwen4-opt): expert matvec that reads each routed expert once per token batch
+        if (tname == "q8_0") {
+            string_to_spv("mul_mat_vec_id_dedup_q8_0_f32", "mul_mat_vec_id_dedup.comp", merge_maps(base_dict, {{"MUL_MAT_ID", "1"}, {data_a_key, "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}}));
+            string_to_spv("mul_mat_vec_id_dedup_glu_q8_0_f32", "mul_mat_vec_id_dedup.comp", merge_maps(base_dict, {{"MUL_MAT_ID", "1"}, {data_a_key, "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}, {"FUSE_GLU", "1"}}));
+        }
 
         // mul mat vec with integer dot product
 #if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
@@ -1100,6 +1115,11 @@ void process_shaders() {
     string_to_spv("topk_nary_search_f32", "topk_nary_search.comp", {{"A_TYPE", "float"}});
     string_to_spv("topk_radix_select_f32", "topk_radix_select.comp", {{"A_TYPE", "float"}});
     string_to_spv("topk_radix_select_f32_subgroup", "topk_radix_select.comp", {{"A_TYPE", "float"}, {"USE_SUBGROUPS", "1"}});
+    // experimental (amd-qwen4-opt): the tournament's tie rule, for GGML_VK_TOPK_RADIX_ROWS
+    string_to_spv("topk_radix_select_f32_exact_subgroup", "topk_radix_select.comp", {{"A_TYPE", "float"}, {"USE_SUBGROUPS", "1"}, {"EXACT_TIES", "1"}});
+    // experimental (amd-qwen4-opt): two-dispatch exact top-k for a few rows of many columns, for GGML_VK_TOPK_CHUNKED
+    string_to_spv("topk_chunked_s1", "topk_chunked.comp", {{"STAGE", "1"}});
+    string_to_spv("topk_chunked_s2", "topk_chunked.comp", {{"STAGE", "2"}});
 
     string_to_spv("argmax_f32", "argmax.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "int"}}));
     string_to_spv("sum_rows_f32", "sum_rows.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));
@@ -1158,6 +1178,22 @@ void process_shaders() {
     // K quant type is selected at runtime via the FaTypeK spec constant.
     std::map<std::string, std::string> li_dict = {{"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV4", "vec4"}, {"DATA_A_IQ4_NL", "1"}};
     string_to_spv("lightning_indexer_f32", "lightning_indexer.comp", li_dict);
+    string_to_spv("lightning_indexer_bt32_f32", "lightning_indexer.comp", merge_maps(li_dict, {{"LI_BT", "32"}}));
+    string_to_spv("lightning_indexer_bt64_f32", "lightning_indexer.comp", merge_maps(li_dict, {{"LI_BT", "64"}}));
+    // experimental (amd-qwen4-opt): f16 keys only, see lightning_indexer_dec.comp
+    string_to_spv("lightning_indexer_dec_f16", "lightning_indexer_dec.comp", {});
+    // experimental (amd-qwen4-opt): the same scores with coalesced key loads, GGML_VK_LI_DEC=2
+    string_to_spv("lightning_indexer_dec_lds_f16", "lightning_indexer_dec_lds.comp", {});
+    // experimental (amd-qwen4-opt): see lightning_indexer_dec16.comp
+    string_to_spv("lightning_indexer_dec16_f16", "lightning_indexer_dec16.comp", {});
+    // experimental (amd-qwen4-opt): f16 keys only, see lightning_indexer_rb.comp
+    string_to_spv("lightning_indexer_rb_f16", "lightning_indexer_rb.comp", {});
+    // experimental (amd-qwen4-opt): packed f16, see lightning_indexer_rbp.comp
+    string_to_spv("lightning_indexer_rbp_f16", "lightning_indexer_rbp.comp", {});
+    // experimental (amd-qwen4-opt): see qsa_sparse_list.comp
+    string_to_spv("qsa_sparse_list", "qsa_sparse_list.comp", {});
+    // experimental (amd-qwen4-opt): see qsa_sparse_list_fast.comp
+    string_to_spv("qsa_sparse_list_fast", "qsa_sparse_list_fast.comp", {});
 
     string_to_spv("rwkv_wkv7_f32", "wkv7.comp", merge_maps(base_dict, {{"A_TYPE", "float"}}));
 

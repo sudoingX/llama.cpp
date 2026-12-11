@@ -1,0 +1,274 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// experimental (amd-qwen4-opt): GGML_VK_QSA_LIST_FAST=1 runs this copy of qsa_sparse_list.comp with a fast path in
+// front. When the kept cells come out strictly ascending in the order (the picks sorted by pool index, each pool's
+// members in their order, then the extra cells), sorting the n_top picks is enough, and the list and the mask writes
+// are the full sort's. Any cell out of that order sends every invocation to the full sort below, so the output is the
+// same in both cases.
+//
+// GGML_VK_QSA_LIST. One workgroup turns one query row's QSA picks straight into the
+// sorted cell list the sparse flash attention gathers. It stands in for TOP_K_MASK, which fills an [n_kv] mask row
+// with -inf and then scatters the kept cells, and for the attention's compaction, which scans that row back into a
+// list: both passes grow with the context. The list holds the kept cells in ascending order with -1 padding, the
+// order the compaction produces, so the attention reads the same columns in the same order. Of the mask only the
+// kept cells are written, the only cells the sparse attention reads.
+
+#define BLOCK 1024
+#define NSORT 4096
+#define PER   (NSORT / BLOCK)
+#define INV   0xFFFFFFFFu
+
+layout(local_size_x = BLOCK, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform parameter {
+    uint n_kv;
+    uint n_top;
+    uint n_pick;
+    uint n_blk;   // >= 1: a pick is a pool of n_blk cells
+    uint n_extra;
+    uint has_score;
+    uint n_list;
+    uint m1;      // rows of the keep mask, broadcast over the query rows
+    uint nbm1;
+    uint nbd1;
+    uint m_offset;
+    uint k_offset;
+    uint s_offset;
+    uint b_offset;
+    uint e_offset;
+    uint d_offset;
+};
+
+layout(binding = 0) readonly  buffer M { uint16_t data_m[]; }; // keep values, f16 bits
+layout(binding = 1) readonly  buffer K { int      data_k[]; }; // picks [n_top, rows]
+layout(binding = 2) readonly  buffer S { uint     data_s[]; }; // scores [n_pick, rows], float bits
+layout(binding = 3) readonly  buffer B { int      data_b[]; }; // pool members [n_blk, n_pick]
+layout(binding = 4) readonly  buffer E { int      data_e[]; }; // extra cells [n_extra, rows]
+layout(binding = 5) writeonly buffer D { uint16_t data_d[]; }; // the mask [n_kv, rows], kept cells only
+layout(binding = 6) writeonly buffer L { int      data_l[]; }; // the list [n_list, rows]
+
+shared uint sv[NSORT];
+shared uint sc[BLOCK];
+// fast path: per subgroup, its kept-cell count and its largest kept cell + 1
+shared uint fs_cnt[BLOCK / 16];
+shared uint fs_max[BLOCK / 16];
+shared uint fs_fail;
+
+// score > -inf, as in top_k_mask.comp
+bool is_live(const uint s) {
+    return s != 0xFF800000u && (s & 0x7FFFFFFFu) <= 0x7F800000u;
+}
+
+// the compaction lists a cell only when its mask value is finite (not inf, not nan), so a kept cell whose
+// keep value is -inf stays out of the list here too
+bool is_finite_f16(const uint h) {
+    return (h & 0x7C00u) != 0x7C00u;
+}
+
+
+#define FBLK 4   // pool members the fast path keeps in registers
+
+// the fast path; false sends every invocation to the full sort (a uniform answer, read after a barrier)
+bool fast_path(const uint row, const uint m_row) {
+    if (n_top + n_extra > BLOCK || n_blk > FBLK || n_blk == 0) {
+        return false;
+    }
+    // invocations in subgroup order, so a lane exchange at distance j < gl_SubgroupSize meets index ^ j
+    const uint idx = gl_SubgroupID * gl_SubgroupSize + gl_SubgroupInvocationID;
+    if (idx == 0) {
+        fs_fail = 0;
+    }
+
+    // the live picks as their pool index, everything else sorts last
+    uint key = INV;
+    if (idx < n_top) {
+        const int p = data_k[k_offset + row * n_top + idx];
+        if (p >= 0 && uint(p) < n_pick && (has_score == 0 || is_live(data_s[s_offset + row * n_pick + uint(p)]))) {
+            key = uint(p);
+        }
+    }
+
+    // bitonic sort, one key per invocation: lane exchanges inside a subgroup, two alternating shared buffers across
+    // subgroups (a stage writes one, the barrier, reads it back; the next shared stage writes the other)
+    uint buf = 0;
+    for (uint k = 2; k <= BLOCK; k <<= 1) {
+        for (uint j = k >> 1; j > 0; j >>= 1) {
+            uint other;
+            if (j < gl_SubgroupSize) {
+                other = subgroupShuffleXor(key, j);
+            } else {
+                sv[buf * BLOCK + idx] = key;
+                barrier();
+                other = sv[buf * BLOCK + (idx ^ j)];
+                buf ^= 1;
+            }
+            const bool up    = (idx & k) == 0;
+            const bool lower = (idx & j) == 0;
+            key = (lower == up) ? min(key, other) : max(key, other);
+        }
+    }
+
+    // this invocation's kept cells: its pool's members, or one extra cell after every pick slot
+    uint c0 = 0, c1 = 0, c2 = 0, c3 = 0;
+    uint n_c = 0;
+    bool order_ok = true;
+    uint last = 0; // last kept cell + 1, 0 = none yet
+    if (key != INV) {
+        [[unroll]] for (uint k = 0; k < FBLK; ++k) {
+            if (k < n_blk) {
+                const int c = data_b[b_offset + key * n_blk + k];
+                if (c >= 0 && uint(c) < n_kv && is_finite_f16(uint(data_m[m_row + uint(c)]))) {
+                    order_ok = order_ok && uint(c) + 1 > last;
+                    last = uint(c) + 1;
+                    if (n_c == 0) { c0 = uint(c); } else if (n_c == 1) { c1 = uint(c); } else if (n_c == 2) { c2 = uint(c); } else { c3 = uint(c); }
+                    n_c++;
+                }
+            }
+        }
+    } else if (idx >= n_top && idx < n_top + n_extra) {
+        const int c = data_e[e_offset + row * n_extra + (idx - n_top)];
+        if (c >= 0 && uint(c) < n_kv && is_finite_f16(uint(data_m[m_row + uint(c)]))) {
+            c0 = uint(c);
+            last = uint(c) + 1;
+            n_c = 1;
+        }
+    }
+    const uint first = n_c > 0 ? c0 + 1 : 0;
+
+    // prefix count and the largest kept cell before this invocation, over subgroups then across them
+    const uint incl_cnt = subgroupInclusiveAdd(n_c);
+    const uint excl_max = subgroupExclusiveMax(last);
+    const uint sg_max   = subgroupMax(last);
+    if (gl_SubgroupInvocationID == gl_SubgroupSize - 1) {
+        fs_cnt[gl_SubgroupID] = incl_cnt;
+        fs_max[gl_SubgroupID] = sg_max;
+    }
+    barrier();
+    uint base_cnt = 0, base_max = 0, total = 0;
+    for (uint s = 0; s < gl_NumSubgroups; ++s) {
+        if (s < gl_SubgroupID) {
+            base_cnt += fs_cnt[s];
+            base_max = max(base_max, fs_max[s]);
+        }
+        total += fs_cnt[s];
+    }
+    const uint before = max(base_max, excl_max);
+    if (!order_ok || (n_c > 0 && first <= before)) {
+        fs_fail = 1;
+    }
+    barrier();
+    if (fs_fail != 0) {
+        barrier();
+        return false;
+    }
+
+    uint pos = base_cnt + incl_cnt - n_c;
+    [[unroll]] for (uint k = 0; k < FBLK; ++k) {
+        if (k < n_c) {
+            const uint c = k == 0 ? c0 : (k == 1 ? c1 : (k == 2 ? c2 : c3));
+            if (pos < n_list) {
+                data_l[row * n_list + pos] = int(c);
+            }
+            pos++;
+            data_d[d_offset + row * nbd1 + c] = data_m[m_row + c];
+        }
+    }
+    for (uint i = total + idx; i < n_list; i += BLOCK) {
+        data_l[row * n_list + i] = -1;
+    }
+    return true;
+}
+
+void main() {
+    const uint row_f   = gl_WorkGroupID.x;
+    const uint m_row_f = m_offset + (row_f % m1) * nbm1;
+    if (fast_path(row_f, m_row_f)) {
+        return;
+    }
+
+    const uint tid   = gl_LocalInvocationIndex;
+    const uint row   = gl_WorkGroupID.x;
+    const uint n_pc  = n_top * n_blk;
+    const uint m_row = m_offset + (row % m1) * nbm1;
+
+    // the candidates: the members of every live pick, then the extra cells; invalid slots sort last
+    [[unroll]] for (uint u = 0; u < PER; ++u) {
+        const uint i = u * BLOCK + tid;
+        uint v = INV;
+        if (i < n_pc) {
+            const int p = data_k[k_offset + row * n_top + i / n_blk];
+            if (p >= 0 && uint(p) < n_pick && (has_score == 0 || is_live(data_s[s_offset + row * n_pick + uint(p)]))) {
+                const int c = data_b[b_offset + uint(p) * n_blk + i % n_blk];
+                if (c >= 0 && uint(c) < n_kv && is_finite_f16(uint(data_m[m_row + uint(c)]))) {
+                    v = uint(c);
+                }
+            }
+        } else if (i < n_pc + n_extra) {
+            const int c = data_e[e_offset + row * n_extra + (i - n_pc)];
+            if (c >= 0 && uint(c) < n_kv && is_finite_f16(uint(data_m[m_row + uint(c)]))) {
+                v = uint(c);
+            }
+        }
+        sv[i] = v;
+    }
+    barrier();
+
+    // bitonic sort, ascending
+    for (uint k = 2; k <= NSORT; k <<= 1) {
+        for (uint j = k >> 1; j > 0; j >>= 1) {
+            [[unroll]] for (uint u = 0; u < PER / 2; ++u) {
+                const uint t = u * BLOCK + tid;
+                const uint i = 2 * j * (t / j) + (t % j);
+                const uint l = i + j;
+                const uint a = sv[i];
+                const uint b = sv[l];
+                if ((a > b) == ((i & k) == 0)) {
+                    sv[i] = b;
+                    sv[l] = a;
+                }
+            }
+            barrier();
+        }
+    }
+
+    // each invocation keeps the distinct valid cells of PER consecutive slots, a scan places them
+    uint cnt = 0;
+    [[unroll]] for (uint u = 0; u < PER; ++u) {
+        const uint i = tid * PER + u;
+        const uint v = sv[i];
+        if (v != INV && (i == 0 || v != sv[i - 1])) {
+            cnt++;
+        }
+    }
+    sc[tid] = cnt;
+    barrier();
+    for (uint off = 1; off < BLOCK; off <<= 1) {
+        const uint add = tid >= off ? sc[tid - off] : 0u;
+        barrier();
+        sc[tid] += add;
+        barrier();
+    }
+    const uint total = sc[BLOCK - 1];
+
+    uint pos = sc[tid] - cnt;
+    [[unroll]] for (uint u = 0; u < PER; ++u) {
+        const uint i = tid * PER + u;
+        const uint v = sv[i];
+        if (v != INV && (i == 0 || v != sv[i - 1])) {
+            if (pos < n_list) {
+                data_l[row * n_list + pos] = int(v);
+            }
+            pos++;
+            data_d[d_offset + row * nbd1 + v] = data_m[m_row + v];
+        }
+    }
+    for (uint i = total + tid; i < n_list; i += BLOCK) {
+        data_l[row * n_list + i] = -1;
+    }
+}

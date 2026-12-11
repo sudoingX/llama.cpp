@@ -155,6 +155,8 @@ struct llama_context {
     // if memory_context is provided, it will be applied first to the context's memory
     // ret contains the status of the graph computation
     // returns nullptr only if ret != GGML_STATUS_SUCCESS
+    int64_t gt_stat[7] = {0, 0, 0, 0, 0, 0, 0}; // experimental (amd-qwen4-opt): LLAMA_GRAPH_TIMING
+
     llm_graph_result * process_ubatch(
                 const llama_ubatch & ubatch,
                     llm_graph_type   gtype,
@@ -462,6 +464,11 @@ private:
     llm_graph_result_ptr gf_res_reserve;
 
     llm_graph_result * gf_res_prev_active = nullptr;
+
+    // experimental (amd-qwen4-opt): LLAMA_MTP_TWO_SCHED=1 gives an MTP draft context a second scheduler, so the graph
+    // without outputs (the catch-up) and the graph with outputs (a draft step) both stay allocated, see process_ubatch()
+    ggml_backend_sched_ptr sched_alt;
+    llm_graph_result * sched_alt_owner = nullptr; // the graph allocated in sched_alt
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;

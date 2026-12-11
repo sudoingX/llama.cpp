@@ -1,0 +1,207 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// experimental (amd-qwen4-opt): exact top-k for a few rows of many columns (the QSA decode pick: 512 of up to 262,144
+// pools for each of the 4-5 tokens of an MTP verify) in two dispatches, instead of the tournament's ~8-9 passes that
+// each only halve the row.
+//
+// The order is the tournament's: key descending, then index ascending, NaN ranks like -inf, -0.0 below +0.0.
+// STAGE 1: workgroup (chunk, row) loads CHUNK columns into shared memory, radix-selects the k largest of the chunk in
+// that order and writes them as (key, index) candidates in index order. An element of the row's top k has fewer than
+// k elements of its own chunk above it, so it is in its chunk's top k: the candidates hold the whole answer.
+// STAGE 2: one workgroup per row radix-selects the k largest candidates in the same order. The candidates sit in
+// ascending index order (chunks in order, each chunk in index order), so on a tie the lowest position is the lowest
+// index. The picked set is the tournament's set; the order inside a row is not specified (the QSA list sorts it).
+
+layout(constant_id = 0) const uint BLOCK_SIZE = 256;
+layout(constant_id = 1) const uint CHUNK = 4096;
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout (binding = 0) readonly buffer A {float data_a[];};  // STAGE 1: the input rows [nrows, ncols]
+layout (binding = 1) buffer CK {uint cand_key[];};         // [nrows, n_chunks * k] order keys
+layout (binding = 2) buffer CI {uint cand_idx[];};         // [nrows, n_chunks * k] column indices
+layout (binding = 3) writeonly buffer D {int data_d[];};   // STAGE 2: [nrows, k]
+
+layout (push_constant) uniform parameter {
+    uint ncols;
+    uint k;
+    uint nrows;
+    uint n_chunks;
+} p;
+
+#define RADIX_SIZE 256u
+
+shared uint histo[RADIX_SIZE];
+shared uint sh_bucket;
+shared uint sh_above;
+shared uint sg_a[64];
+shared uint sg_b[64];
+#if STAGE == 1
+shared uint keys_sh[CHUNK];
+#endif
+
+// order-preserving float -> uint with NaN as -inf, the keys of topk_nary_search.comp (-0.0 ranks below +0.0)
+uint f2ui(const float v) {
+    uint y = floatBitsToUint(isnan(v) ? uintBitsToFloat(0xFF800000u) : v);
+    if ((y & 0x80000000u) != 0u) {
+        y ^= 0xFFFFFFFFu;
+    } else {
+        y |= 0x80000000u;
+    }
+    return y;
+}
+
+uint key_at(const uint base, const uint i) {
+#if STAGE == 1
+    return keys_sh[i];
+#else
+    return cand_key[base + i];
+#endif
+}
+
+// the k-th largest key of [0, len): returns it, desired = how many keys equal to it are taken (lowest index first)
+uint radix_select(const uint base, const uint len, out uint desired_out) {
+    const uint tid = gl_LocalInvocationID.x;
+    uint prefix  = 0;
+    uint desired = p.k;
+
+    [[unroll]] for (int shift = 24; shift >= 0; shift -= 8) {
+        for (uint i = tid; i < RADIX_SIZE; i += BLOCK_SIZE) {
+            histo[i] = 0;
+        }
+        barrier();
+
+        const uint hi_mask   = shift == 24 ? 0u : (0xFFFFFFFFu << uint(shift + 8));
+        const uint prefix_hi = prefix & hi_mask;
+        uint run_b = RADIX_SIZE;
+        uint run_n = 0;
+        for (uint i = tid; i < len; i += BLOCK_SIZE) {
+            const uint key = key_at(base, i);
+            if ((key & hi_mask) == prefix_hi) {
+                const uint b = (key >> uint(shift)) & (RADIX_SIZE - 1u);
+                if (b != run_b) {
+                    if (run_n != 0) {
+                        atomicAdd(histo[run_b], run_n);
+                    }
+                    run_b = b;
+                    run_n = 0;
+                }
+                run_n++;
+            }
+        }
+        if (run_n != 0) {
+            atomicAdd(histo[run_b], run_n);
+        }
+        barrier();
+
+        // top-down scan: invocation t holds bucket 255 - t
+        uint c = 0, incl = 0;
+        if (tid < RADIX_SIZE) {
+            c = histo[RADIX_SIZE - 1u - tid];
+            incl = subgroupInclusiveAdd(c);
+            if (gl_SubgroupInvocationID == gl_SubgroupSize - 1u) {
+                sg_a[gl_SubgroupID] = incl;
+            }
+        }
+        barrier();
+        if (tid < RADIX_SIZE) {
+            for (uint s = 0; s < gl_SubgroupID; ++s) {
+                incl += sg_a[s];
+            }
+            if (incl - c < desired && incl >= desired) {
+                sh_bucket = RADIX_SIZE - 1u - tid;
+                sh_above  = incl - c;
+            }
+        }
+        barrier();
+
+        prefix  |= sh_bucket << uint(shift);
+        desired -= sh_above;
+        barrier();
+    }
+
+    desired_out = desired;
+    return prefix;
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint row = gl_WorkGroupID.y;
+
+#if STAGE == 1
+    const uint chunk = gl_WorkGroupID.x;
+    const uint c0    = chunk * CHUNK;
+    if (c0 >= p.ncols) {
+        return;
+    }
+    const uint len  = min(CHUNK, p.ncols - c0);
+    const uint out0 = (row * p.n_chunks + chunk) * p.k;
+
+    for (uint i = tid; i < len; i += BLOCK_SIZE) {
+        keys_sh[i] = f2ui(data_a[row * p.ncols + c0 + i]);
+    }
+    barrier();
+
+    if (len <= p.k) {
+        // the whole chunk is a candidate; key 0 pads below every real key (f2ui(-inf) = 0x007FFFFF)
+        for (uint i = tid; i < p.k; i += BLOCK_SIZE) {
+            cand_key[out0 + i] = i < len ? keys_sh[i] : 0u;
+            cand_idx[out0 + i] = i < len ? c0 + i : 0u;
+        }
+        return;
+    }
+    const uint base = 0;
+#else
+    const uint len  = p.n_chunks * p.k;
+    const uint base = row * len;
+#endif
+
+    uint desired;
+    const uint thr = radix_select(base, len, desired);
+
+    // ordered compaction: invocation tid owns the contiguous range [i0, i1), so the scans run in index order
+    const uint ept = (len + BLOCK_SIZE - 1u) / BLOCK_SIZE;
+    const uint i0  = min(tid * ept, len);
+    const uint i1  = min(i0 + ept, len);
+    uint n_gt = 0, n_eq = 0;
+    for (uint i = i0; i < i1; ++i) {
+        const uint key = key_at(base, i);
+        n_gt += key > thr ? 1u : 0u;
+        n_eq += key == thr ? 1u : 0u;
+    }
+    uint ex_gt = subgroupExclusiveAdd(n_gt);
+    uint ex_eq = subgroupExclusiveAdd(n_eq);
+    if (gl_SubgroupInvocationID == gl_SubgroupSize - 1u) {
+        sg_a[gl_SubgroupID] = ex_gt + n_gt;
+        sg_b[gl_SubgroupID] = ex_eq + n_eq;
+    }
+    barrier();
+    for (uint s = 0; s < gl_SubgroupID; ++s) {
+        ex_gt += sg_a[s];
+        ex_eq += sg_b[s];
+    }
+
+    uint pos     = ex_gt + min(ex_eq, desired);
+    uint eq_seen = ex_eq;
+    for (uint i = i0; i < i1; ++i) {
+        const uint key = key_at(base, i);
+        bool take = key > thr;
+        if (key == thr) {
+            take = eq_seen < desired;
+            eq_seen++;
+        }
+        if (take) {
+#if STAGE == 1
+            cand_key[out0 + pos] = key;
+            cand_idx[out0 + pos] = c0 + i;
+#else
+            data_d[row * p.k + pos] = int(cand_idx[base + i]);
+#endif
+            pos++;
+        }
+    }
+}

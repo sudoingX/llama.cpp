@@ -358,6 +358,9 @@ struct vk_command_pool {
         return std::count_if(cmd_buffers.begin(), cmd_buffers.end(),
             [](const auto& cb) { return cb.in_use; });
     }
+
+    // experimental (amd-qwen4-opt): command buffers of a replay slot are submitted more than once
+    bool persistent = false;
 };
 
 struct vk_queue_handle {
@@ -464,10 +467,12 @@ struct vk_fa_pipeline_state {
     ggml_type v_type;
     uint32_t bias_bins;
     uint32_t gqa_tok;
+    // experimental (amd-qwen4-opt): scalar path on the fp32 module (FLOAT_TYPE float) on an fp16 device
+    bool fp32_float = false;
 
     bool operator<(const vk_fa_pipeline_state &b) const {
-        return std::tie(HSK, HSV, Br, Bc, D_split, row_split, shmem_staging, path, workgroup_size, subgroup_size, aligned, f32acc, flags, limit_occupancy_shmem, k_type, v_type, bias_bins, gqa_tok) <
-               std::tie(b.HSK, b.HSV, b.Br, b.Bc, b.D_split, b.row_split, b.shmem_staging, b.path, b.workgroup_size, b.subgroup_size, b.aligned, b.f32acc, b.flags, b.limit_occupancy_shmem, b.k_type, b.v_type, b.bias_bins, b.gqa_tok);
+        return std::tie(HSK, HSV, Br, Bc, D_split, row_split, shmem_staging, path, workgroup_size, subgroup_size, aligned, f32acc, flags, limit_occupancy_shmem, k_type, v_type, bias_bins, gqa_tok, fp32_float) <
+               std::tie(b.HSK, b.HSV, b.Br, b.Bc, b.D_split, b.row_split, b.shmem_staging, b.path, b.workgroup_size, b.subgroup_size, b.aligned, b.f32acc, b.flags, b.limit_occupancy_shmem, b.k_type, b.v_type, b.bias_bins, b.gqa_tok, b.fp32_float);
     }
 };
 
@@ -704,6 +709,8 @@ enum rms_norm_mode {
     RMS_NORM_MUL_ROPE,
     RMS_NORM_MUL_ROPE_VIEW_SET_ROWS,
     RMS_NORM_VIEW_SET_ROWS,
+    RMS_NORM_SCALE,      // experimental (amd-qwen4-opt): rms_norm -> scale, GGML_VK_FUSE_RMS_SCALE
+    RMS_NORM_MUL_MUL,    // experimental (amd-qwen4-opt): rms_norm -> mul -> mul, GGML_VK_FUSE_RMS_MUL_MUL
     RMS_NORM_COUNT,
 };
 
@@ -898,6 +905,17 @@ struct vk_device_struct {
     vk_pipeline pipeline_dequant_mul_mat_vec_f32_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
     vk_pipeline pipeline_dequant_mul_mat_vec_f16_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
     vk_pipeline pipeline_dequant_mul_mat_vec_id_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
+    vk_pipeline pipeline_mmv_id_dedup_q8_0[DMMV_WG_SIZE_COUNT]; // experimental (amd-qwen4-opt)
+    vk_pipeline pipeline_dmmv_q8_0_smallk[DMMV_WG_SIZE_COUNT][mul_mat_vec_max_cols]; // experimental (amd-qwen4-opt): dense q8_0, small K
+    vk_pipeline pipeline_mmv_id_dedup_q8_0_smallk[DMMV_WG_SIZE_COUNT];
+    // experimental (amd-qwen4-opt): GGML_VK_DEDUP_SPLIT, low-multiplicity and high-multiplicity halves
+    vk_pipeline pipeline_mmv_id_dedup_lo_q8_0[DMMV_WG_SIZE_COUNT];
+    vk_pipeline pipeline_mmv_id_dedup_lo_q8_0_smallk[DMMV_WG_SIZE_COUNT];
+    vk_pipeline pipeline_mmv_id_dedup_hi_q8_0[DMMV_WG_SIZE_COUNT];
+    vk_pipeline pipeline_mmv_id_dedup_hi_q8_0_smallk[DMMV_WG_SIZE_COUNT]; // experimental (amd-qwen4-opt): K <= 512
+    vk_pipeline pipeline_mmv_id_dedup_glu_q8_0[DMMV_WG_SIZE_COUNT]; // experimental (amd-qwen4-opt): gate + up + swiglu
+    vk_pipeline pipeline_dmmv_hc_down[2][mul_mat_vec_max_cols];   // experimental (amd-qwen4-opt): [q8_0, q4_0][cols]
+    vk_pipeline pipeline_dmmv_hc_up_pre[2][mul_mat_vec_max_cols]; // experimental (amd-qwen4-opt): [q8_0, q4_0][cols]
 
     vk_pipeline pipeline_dequant_mul_mat_vec_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
     vk_pipeline pipeline_dequant_mul_mat_vec_id_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
@@ -964,6 +982,8 @@ struct vk_device_struct {
     std::array<vk_pipeline, 3> pipeline_rms_norm[2][2];
     // [src/dst 0=fp32,1=bf16][residual 0=fp32,1=bf16][post mul]
     std::array<vk_pipeline, 3> pipeline_rms_norm_mul_add[2][2][2];
+    std::array<vk_pipeline, 3> pipeline_rms_norm_scale_f32;
+    std::array<vk_pipeline, 3> pipeline_rms_norm_mul_mul_f32;
     vk_pipeline pipeline_rms_norm_mul_add_partials_f32;
     vk_pipeline pipeline_rms_norm_mul_add_mul_partials_f32;
     vk_pipeline pipeline_rms_norm_set_rows_f32_f32;
@@ -1014,6 +1034,8 @@ struct vk_device_struct {
     vk_pipeline pipeline_topk_f32[num_topk_pipelines];
     vk_pipeline pipeline_topk_radix_f32;
     vk_pipeline pipeline_topk_radix_qsa; // qwen4 QSA indexer fusion (f16 mask)
+    vk_pipeline pipeline_topk_radix_exact; // experimental (amd-qwen4-opt): the tournament's tie rule
+    vk_pipeline pipeline_topk_chunked[3];  // experimental (amd-qwen4-opt): stage 1 for 4096 and 8192 columns, stage 2
     vk_pipeline pipeline_sum_rows_f32;
     vk_pipeline pipeline_sum_rows_short_f32;
     vk_pipeline pipeline_cross_entropy_loss_f32, pipeline_cross_entropy_loss_f32_wg512;
@@ -1033,6 +1055,8 @@ struct vk_device_struct {
     vk_pipeline pipeline_dsv4_hc_post_f32;
     vk_pipeline pipeline_dsv4_hc_post_nocomb_f32;
     vk_pipeline pipeline_top_k_mask_f16;
+    vk_pipeline pipeline_qsa_list; // experimental (amd-qwen4-opt), see GGML_VK_QSA_LIST
+    vk_pipeline pipeline_qsa_list_fast; // experimental (amd-qwen4-opt), see GGML_VK_QSA_LIST_FAST
     vk_pipeline pipeline_top_k_mask_f32;
     std::map<vk_solve_tri_pipeline_state, vk_pipeline> pipeline_solve_tri_f32;
     vk_pipeline pipeline_im2col_f32, pipeline_im2col_f32_f16;
@@ -1054,6 +1078,13 @@ struct vk_device_struct {
     vk_pipeline pipeline_rwkv_wkv7_f32;
     vk_pipeline pipeline_gated_linear_attn_f32;
     vk_pipeline pipeline_lightning_indexer_f32[GGML_TYPE_COUNT];
+    vk_pipeline pipeline_lightning_indexer_dec_f16; // experimental (amd-qwen4-opt), see GGML_VK_LI_DEC
+    vk_pipeline pipeline_lightning_indexer_dec_lds_f16; // experimental (amd-qwen4-opt), GGML_VK_LI_DEC=2
+    vk_pipeline pipeline_lightning_indexer_dec16_f16; // experimental (amd-qwen4-opt), GGML_VK_LI_DEC=3
+    vk_pipeline pipeline_lightning_indexer_rb_f16;  // experimental (amd-qwen4-opt), see GGML_VK_LI_RB
+    vk_pipeline pipeline_lightning_indexer_rbp_f16; // experimental (amd-qwen4-opt), see GGML_VK_LI_RBP
+    vk_pipeline pipeline_lightning_indexer_bt32_f32[GGML_TYPE_COUNT]; // experimental (amd-qwen4-opt), see GGML_VK_LI_BT
+    vk_pipeline pipeline_lightning_indexer_bt64_f32[GGML_TYPE_COUNT];
     // [size_idx][kda][replay] where size_idx: 0=d16, 1=d32, 2=d64, 3=d128
     vk_pipeline pipeline_gated_delta_net[4][2][2];
     vk_pipeline pipeline_gated_delta_net_cm[2];
@@ -1354,6 +1385,27 @@ class vk_perf_logger {
     uint32_t print_count {};
 };
 
+// experimental (amd-qwen4-opt): one recorded graph kept for GGML_VK_GRAPH_REPLAY, with its own command pool and
+// descriptor sets so no other graph writes what its command buffers bind
+struct vk_graph_replay_slot {
+    const ggml_cgraph * cgraph = nullptr;
+    uint64_t sig = 0;
+    int n_nodes = 0;
+    bool valid = false;
+    bool inflight = false;
+    uint64_t destroy_count = 0;
+    uint64_t last_use = 0;
+    uint64_t hits = 0;
+    uint64_t records = 0;
+    vk_command_pool pool;
+    std::vector<vk::DescriptorPool> descriptor_pools;
+    std::vector<vk::DescriptorSet> descriptor_sets;
+    std::vector<std::vector<vk::DescriptorBufferInfo>> descriptor_set_bindings;
+    uint64_t descriptor_set_bindings_destroy_count = 0;
+    std::vector<vk::CommandBuffer> cmd_bufs;
+    std::vector<vk_staging_memset> memsets;
+};
+
 struct ggml_backend_vk_context {
     std::string name;
 
@@ -1367,6 +1419,10 @@ struct ggml_backend_vk_context {
     ggml_vk_garbage_collector gc;
     size_t prealloc_size_x, prealloc_size_y, prealloc_size_split_k, prealloc_size_add_rms_partials, prealloc_size_add_rms_partials_offset;
     vk_buffer prealloc_x, prealloc_y, prealloc_split_k, prealloc_add_rms_partials, sync_staging;
+    // experimental (amd-qwen4-opt): GGML_VK_QSA_LIST, the cell list of the TOP_K_MASK built in list mode,
+    // read by the flash attention whose mask is qsa_list_dst
+    vk_buffer qsa_list_buf;
+    const ggml_tensor * qsa_list_dst = nullptr;
     vk::Fence fence, almost_ready_fence;
     bool submit_pending {};
     bool almost_ready_fence_pending {};
@@ -1410,6 +1466,16 @@ struct ggml_backend_vk_context {
     vk_command_pool compute_cmd_pool;
     vk_command_pool transfer_cmd_pool;
 
+    // experimental (amd-qwen4-opt): GGML_VK_GRAPH_REPLAY
+    std::array<vk_graph_replay_slot, 4> graph_replay {};
+    vk_graph_replay_slot * graph_rec = nullptr;
+    bool graph_rec_ok = false;
+    uint32_t graph_rec_nbatch = 0;
+    uint64_t graph_replay_tick = 0;
+    uint64_t graph_replay_hits = 0;
+    uint64_t graph_replay_records = 0;
+    uint64_t graph_replay_bypass = 0;
+
     // number of additional consecutive nodes that are being fused with the
     // node currently being processed
     int num_additional_fused_ops {};
@@ -1422,6 +1488,8 @@ struct ggml_backend_vk_context {
     // QSA indexer gather+add+top_k fused into one radix-select
     bool fused_topk_qsa {};
     bool fused_hc_post_gate {};
+    bool fused_moe_glu {}; // experimental (amd-qwen4-opt): MUL_MAT_ID gate, MUL_MAT_ID up, GLU
+    int fused_hc_mode {};  // experimental (amd-qwen4-opt): 1 HC_DOWN, 2 HC_UP_PRE
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
 
     // for GGML_VK_PERF_LOGGER

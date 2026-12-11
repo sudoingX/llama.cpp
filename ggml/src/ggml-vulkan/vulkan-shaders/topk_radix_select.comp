@@ -72,7 +72,13 @@ float gather(uint row, uint i) {
 
 float load(uint row, uint i, bool first) {
     if (QSA == 0) {
+#if defined(EXACT_TIES)
+        // NaN ranks lowest, like -inf: the rule of the multi-pass tournament (topk_nary_search)
+        const float v = data_a[row * p.ncols + i];
+        return isnan(v) ? uintBitsToFloat(0xFF800000u) : v;
+#else
         return data_a[row * p.ncols + i];
+#endif
     }
     // materialize the scattered gather on the first pass and reuse it after; each
     // invocation only touches its own scratch entries, so no barrier is needed
@@ -201,6 +207,40 @@ void topk(const uint row) {
         }
         return;
     }
+
+#if defined(EXACT_TIES) && defined(USE_SUBGROUPS)
+    // more ties than slots: the lowest indices win, the rule of the multi-pass tournament (topk_nary_search keeps the
+    // first positions on a tie and every pass keeps equal values in index order), so the picked set is the same set
+    for (uint i = tid; i < ncols; i += BLOCK_SIZE) {
+        if (f2ui(load(row, i, false)) > threshold) {
+            data_d[row_out + atomicAdd(out_count, 1u)] = int(i);
+        }
+    }
+    uint tie_base = 0;
+    for (uint i0 = 0; i0 < ncols && tie_base < desired; i0 += BLOCK_SIZE) {
+        const uint i  = i0 + tid;
+        const uint t  = (i < ncols && f2ui(load(row, i, false)) == threshold) ? 1u : 0u;
+        const uint ex = subgroupExclusiveAdd(t);
+        const uint st = subgroupAdd(t);
+        if (subgroupElect()) {
+            sg_tied[gl_SubgroupID] = st;
+        }
+        barrier();
+        uint before = 0, total = 0;
+        for (uint s = 0; s < NUM_SUBGROUPS; ++s) {
+            const uint v = sg_tied[s];
+            before += s < gl_SubgroupID ? v : 0u;
+            total  += v;
+        }
+        const uint rank = tie_base + before + ex;
+        if (t != 0u && rank < desired) {
+            data_d[row_out + (p.k - desired) + rank] = int(i);
+        }
+        tie_base += total;
+        barrier();
+    }
+    return;
+#endif
 
     // more ties than slots: rank them in invocation order, which does not depend on the scheduling
     uint ct = 0;

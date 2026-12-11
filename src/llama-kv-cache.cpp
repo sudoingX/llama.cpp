@@ -13,6 +13,7 @@
 #include <map>
 #include <stdexcept>
 #include <unordered_map>
+#include <thread>
 
 static bool ggml_is_power_of_2(int n) {
     return (n & (n - 1)) == 0;
@@ -1755,7 +1756,9 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
 
         const int32_t * rows = rows_all ? rows_all + s*n_kv : nullptr;
 
-        for (uint32_t ii = 0; ii < n_tps; ++ii) {
+        // experimental (amd-qwen4-opt): the row loop body as a lambda, so that LLAMA_KQ_MASK_THREADS=N can fill the
+        // rows after each sequence's first row in parallel (each copies that row and patches its own cells)
+        auto fill_row = [&](const uint32_t ii) {
             const uint32_t i = s*n_tps + ii;
 
             const llama_seq_id seq_id = ubatch->seq_id[i][0];
@@ -1782,11 +1785,16 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
             // ref:  https://github.com/ggml-org/llama.cpp/pull/18842
             bool prev = false;
 
-            auto & idxs = seq_idxs[seq_id];
+            // find/at only on the parallel rows: their keys exist, and the first rows (serial) insert them
+            auto it_idxs = seq_idxs.find(seq_id);
+            if (it_idxs == seq_idxs.end()) {
+                it_idxs = seq_idxs.emplace(seq_id, std::vector<uint32_t>()).first;
+            }
+            auto & idxs = it_idxs->second;
 
             if (!alibi) {
                 if (seq_srct.find(seq_id) != seq_srct.end()) {
-                    const uint32_t srct = seq_srct[seq_id];
+                    const uint32_t srct = seq_srct.at(seq_id);
 
                     const uint64_t idst_prev = n_kv*srct;
 
@@ -1876,6 +1884,41 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
 skip:
                 data[idst + c] = mask_drop;
             }
+        };
+
+        static const int n_mask_threads = [] {
+            const char * e = getenv("LLAMA_KQ_MASK_THREADS");
+            return e ? std::max(1, atoi(e)) : 1;
+        }();
+        if (n_mask_threads > 1 && !alibi && !args.block_uniform && n_tps >= 64 && n_kv >= 65536) {
+            // each sequence's first row in order (it records the cells the later rows patch), the rest in parallel
+            std::vector<uint32_t> rest;
+            rest.reserve(n_tps);
+            for (uint32_t ii = 0; ii < n_tps; ++ii) {
+                const llama_seq_id seq_id = ubatch->seq_id[s*n_tps + ii][0];
+                if (seq_srct.find(seq_id) == seq_srct.end()) {
+                    fill_row(ii);
+                } else {
+                    rest.push_back(ii);
+                }
+            }
+            const size_t n_w = std::min<size_t>((size_t) n_mask_threads, rest.size());
+            std::vector<std::thread> workers;
+            workers.reserve(n_w);
+            for (size_t t = 0; t < n_w; ++t) {
+                workers.emplace_back([&, t] {
+                    for (size_t r = t; r < rest.size(); r += n_w) {
+                        fill_row(rest[r]);
+                    }
+                });
+            }
+            for (auto & w : workers) {
+                w.join();
+            }
+        } else {
+            for (uint32_t ii = 0; ii < n_tps; ++ii) {
+                fill_row(ii);
+            }
         }
     }
 }
@@ -1964,7 +2007,9 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
             causal_attn = swa_type != LLAMA_SWA_TYPE_NONE;
         }
 
-        //const int64_t t_start = ggml_time_us();
+        // experimental (amd-qwen4-opt): LLAMA_KQ_MASK_TIMING=1 logs every mask fill
+        static const bool mask_timing = getenv("LLAMA_KQ_MASK_TIMING") != nullptr;
+        const int64_t t_start = mask_timing ? ggml_time_us() : 0;
 
         const args_set_input_attn_mask args = {
             /*.hparams          =*/ hparams,
@@ -1986,9 +2031,42 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
             set_input_attn_mask_impl<float>(args, (float *) dst->data, causal_attn);
         }
 
-        //const int64_t t_end = ggml_time_us();
+        if (mask_timing) {
+            LLAMA_LOG_WARN("%s: kq mask %lld x %u: %.3f ms\n", __func__, (long long) n_kv, n_tokens, (ggml_time_us() - t_start)/1000.0);
+        }
+    }
+}
 
-        //LLAMA_LOG_ERROR("%s: kq mask time: %0.3f ms\n", __func__, (t_end - t_start)/1000.0);
+// experimental (amd-qwen4-opt): only the window's cells are visited, so the cost does not grow with the cache
+void llama_kv_cache::set_input_attn_mask_window(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t c0) const {
+    GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
+    GGML_ASSERT(dst->ne[1] == (int64_t) ubatch->n_tokens && dst->ne[2] == 1 && dst->ne[3] == 1);
+
+    const int64_t w = dst->ne[0];
+
+    std::vector<int32_t> rows(w);
+    for (int64_t j = 0; j < w; ++j) {
+        rows[j] = (int32_t) (c0 + j);
+    }
+
+    const args_set_input_attn_mask args = {
+        /*.hparams          =*/ hparams,
+        /*.ubatch           =*/ ubatch,
+        /*.v_cells          =*/ v_cells,
+        /*.seq_to_stream    =*/ seq_to_stream,
+        /*.n_swa            =*/ n_swa,
+        /*.swa_type         =*/ swa_type,
+        /*.n_kv             =*/ w,
+        /*.n_stream         =*/ 1,
+        /*.n_tps            =*/ (int64_t) ubatch->n_tokens,
+        /*.rows             =*/ rows.data(),
+        /*.block_uniform    =*/ false,
+    };
+
+    if (dst->type == GGML_TYPE_F16) {
+        set_input_attn_mask_impl<ggml_fp16_t>(args, (ggml_fp16_t *) dst->data, true);
+    } else {
+        set_input_attn_mask_impl<float>(args, (float *) dst->data, true);
     }
 }
 
@@ -2107,11 +2185,31 @@ void llama_kv_cache::set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool
         }
     }
 
-    std::vector<ggml_fp16_t> pool_mask_data(n_pool*n_tokens, ggml_fp32_to_fp16(-INFINITY));
+    // experimental (amd-qwen4-opt): the pool mask is n_pool x n_tokens f16 (268 MB per ubatch at 1M). Each row is
+    // written whole, straight into the input buffer when it is host memory: a sequence whose pools run 0, 1, 2, ...
+    // gets two range fills, any other the -inf fill and the per-pool zeros; with LLAMA_KQ_MASK_THREADS=N the rows go
+    // to N threads. The bytes are the ones the element loop wrote.
+    static const bool kpool_timing = getenv("LLAMA_KQ_MASK_TIMING") != nullptr;
+    const int64_t t_kp0 = kpool_timing ? ggml_time_us() : 0;
+
+    const bool pm_host = pool_mask->buffer && ggml_backend_buffer_is_host(pool_mask->buffer) && ggml_is_contiguous(pool_mask);
+    std::vector<ggml_fp16_t> pool_mask_tmp(pm_host ? 0 : n_pool*n_tokens);
+    ggml_fp16_t * pool_mask_data = pm_host ? (ggml_fp16_t *) pool_mask->data : pool_mask_tmp.data();
     std::vector<int32_t>     tail_idxs_data(kpool*n_tokens, 0);
 
+    std::vector<char> pools_in_order(ubatch->n_seqs_unq, 1);
+    for (uint32_t s = 0; s < ubatch->n_seqs_unq; ++s) {
+        for (size_t g = 0; g < seq_pools[s].size(); ++g) {
+            if (seq_pools[s][g] != (int32_t) g) {
+                pools_in_order[s] = 0;
+                break;
+            }
+        }
+    }
+
     const ggml_fp16_t zero = ggml_fp32_to_fp16(0.0f);
-    for (int64_t i = 0; i < n_tokens; ++i) {
+    const ggml_fp16_t ninf = ggml_fp32_to_fp16(-INFINITY);
+    auto fill_token = [&](const int64_t i) {
         // a token shared by several sequences has the same history in each, so its first one stands for all
         const llama_seq_id seq_id = ubatch->seq_id[i][0];
         const uint32_t     s      = ubatch->seq_idx[seq_id];
@@ -2120,8 +2218,15 @@ void llama_kv_cache::set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool
         const int32_t      group  = r/kpool;
 
         // the token sees the full pools of its sequence before its own
-        for (int32_t g = 0; g < group; ++g) {
-            pool_mask_data[i*n_pool + seq_pools[s][g]] = zero;
+        ggml_fp16_t * row = pool_mask_data + i*n_pool;
+        if (pools_in_order[s]) {
+            std::fill(row, row + group, zero);
+            std::fill(row + group, row + n_pool, ninf);
+        } else {
+            std::fill(row, row + n_pool, ninf);
+            for (int32_t g = 0; g < group; ++g) {
+                row[seq_pools[s][g]] = zero;
+            }
         }
 
         // the token's own pool, up to the token itself, the token's cell again for the members it does not have yet
@@ -2129,12 +2234,42 @@ void llama_kv_cache::set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool
             const int32_t rm = group*(int32_t) kpool + m;
             tail_idxs_data[i*kpool + m] = rm <= r ? order[s][rm] : (int32_t) sinfo.idxs[0][i];
         }
+    };
+
+    static const int n_mask_threads = [] {
+        const char * e = getenv("LLAMA_KQ_MASK_THREADS");
+        return e ? std::max(1, atoi(e)) : 1;
+    }();
+    if (n_mask_threads > 1 && n_tokens >= 64 && n_pool >= 16384) {
+        const int64_t n_w = std::min<int64_t>(n_mask_threads, n_tokens);
+        std::vector<std::thread> workers;
+        workers.reserve(n_w);
+        for (int64_t t = 0; t < n_w; ++t) {
+            workers.emplace_back([&, t] {
+                for (int64_t i = t; i < n_tokens; i += n_w) {
+                    fill_token(i);
+                }
+            });
+        }
+        for (auto & w : workers) {
+            w.join();
+        }
+    } else {
+        for (int64_t i = 0; i < n_tokens; ++i) {
+            fill_token(i);
+        }
     }
 
     ggml_backend_tensor_set(pool_idxs, pool_idxs_data.data(), 0, ggml_nbytes(pool_idxs));
     ggml_backend_tensor_set(pool_pos,  pool_pos_data.data(),  0, ggml_nbytes(pool_pos));
-    ggml_backend_tensor_set(pool_mask, pool_mask_data.data(), 0, ggml_nbytes(pool_mask));
+    if (!pm_host) {
+        ggml_backend_tensor_set(pool_mask, pool_mask_data, 0, ggml_nbytes(pool_mask));
+    }
     ggml_backend_tensor_set(tail_idxs, tail_idxs_data.data(), 0, ggml_nbytes(tail_idxs));
+    if (kpool_timing) {
+        LLAMA_LOG_WARN("%s: pool mask %lld x %lld (host %d): %.3f ms\n", __func__, (long long) n_pool, (long long) n_tokens, (int) pm_host,
+                (ggml_time_us() - t_kp0)/1000.0);
+    }
 }
 
 bool llama_kv_cache::has_cell_ext() const {
@@ -3270,6 +3405,10 @@ void llama_kv_cache_context::set_input_k_idxs(ggml_tensor * dst, const llama_uba
 
 void llama_kv_cache_context::set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ubatch) const {
     kv->set_input_v_idxs(dst, ubatch, sinfos[i_cur]);
+}
+
+void llama_kv_cache_context::set_input_attn_mask_window(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t c0) const {
+    kv->set_input_attn_mask_window(dst, ubatch, c0);
 }
 
 void llama_kv_cache_context::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const {

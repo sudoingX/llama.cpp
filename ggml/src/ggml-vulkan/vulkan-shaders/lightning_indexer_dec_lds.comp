@@ -1,0 +1,143 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// experimental (amd-qwen4-opt): lightning_indexer_dec.comp with coalesced key loads (GGML_VK_LI_DEC=2).
+// The decode indexer gives each invocation one 256-byte key and loads it straight from global memory, so every load
+// instruction of a wave touches 64 different keys 256 bytes apart. Here the workgroup loads its 256 keys a quarter at a
+// time (64 bytes of each key, 16 KB, in 16-byte loads that run along memory), stages them in shared memory, and each
+// invocation reads its own key's quarter back. The scores keep the same expression and the same order: every query
+// row's dot product still runs c4 = 0..31 in sequence (the partial sums carry over between quarters), then the heads
+// in order, so the output is bit-identical to lightning_indexer_dec.comp. Needs dense 256-byte key rows (host checks).
+
+#define HEAD_SIZE 128
+#define WG_SIZE   256
+#define MAX_T     8
+#define MAX_H     4
+#define QUARTER   8                   // f16vec4 per key per stage (64 bytes)
+#define KSTRIDE   (QUARTER + 1)       // uvec2 per staged key, one pad slot so the reads spread over all banks
+
+layout(local_size_x = WG_SIZE, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer QBuf { float q[]; };
+layout(binding = 1) readonly buffer KBufU4 { uvec4 k_u4[]; };
+layout(binding = 2) readonly buffer WBuf { float weights[]; };
+layout(binding = 3) readonly buffer MBuf { float16_t mask[]; };
+layout(binding = 4) writeonly buffer DstBuf { float dst[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint n_kv;
+    uint n_heads;
+    uint n_tokens;
+    uint n_masks;
+    uint q_nb1;
+    uint q_nb2;
+    uint q_nb3;
+    uint k_nb2;
+    uint k_nb3;
+    uint w_nb1;
+    uint w_nb3;
+    uint m_nb1;
+    uint m_nb3;
+    uint d_nb1;
+    uint d_nb3;
+};
+
+// row h*MAX_T + t holds head h of token t
+shared f16vec4 q_sh[MAX_H * MAX_T][HEAD_SIZE / 4];
+shared float   w_sh[MAX_H * MAX_T];
+shared uvec2   k_sh[WG_SIZE * KSTRIDE];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint ik0 = gl_WorkGroupID.x * WG_SIZE;
+    const uint ik  = ik0 + tid;
+    const uint s   = gl_WorkGroupID.z;
+
+    [[unroll]] for (uint i = tid; i < MAX_H * MAX_T * HEAD_SIZE / 4; i += WG_SIZE) {
+        const uint r  = i / (HEAD_SIZE / 4);
+        const uint c4 = i % (HEAD_SIZE / 4);
+        const uint h  = r / MAX_T;
+        const uint t  = r % MAX_T;
+
+        vec4 v = vec4(0.0);
+        if (h < n_heads && t < n_tokens) {
+            const uint q_base = h * q_nb1 + t * q_nb2 + s * q_nb3 + c4 * 4;
+            v = vec4(q[q_base], q[q_base + 1], q[q_base + 2], q[q_base + 3]);
+        }
+        q_sh[r][c4] = f16vec4(v);
+    }
+    if (tid < MAX_H * MAX_T) {
+        const uint h = tid / MAX_T;
+        const uint t = tid % MAX_T;
+        w_sh[tid] = (h < n_heads && t < n_tokens) ? weights[h + t * w_nb1 + s * w_nb3] : 0.0;
+    }
+
+    float qk[MAX_T][MAX_H];
+    [[unroll]] for (uint t = 0; t < MAX_T; ++t) {
+        [[unroll]] for (uint h = 0; h < MAX_H; ++h) {
+            qk[t][h] = 0.0;
+        }
+    }
+
+    // key row ik starts at uvec4 (ik * 256 + s * k_nb3) / 16; a quarter is 4 uvec4
+    const uint kbase = (s * k_nb3) / 16;
+    const uint n_here = min(WG_SIZE, n_kv - min(n_kv, ik0));
+
+    [[unroll]] for (uint qtr = 0; qtr < 4; ++qtr) {
+        barrier();
+        // the workgroup's keys, quarter qtr: 4 * WG_SIZE uvec4 in memory order
+        [[unroll]] for (uint rep = 0; rep < 4; ++rep) {
+            const uint idx  = rep * WG_SIZE + tid;
+            const uint key  = idx / 4;
+            const uint part = idx % 4;
+            uvec4 v = uvec4(0);
+            if (key < n_here) {
+                v = k_u4[kbase + (ik0 + key) * (HEAD_SIZE / 8) + qtr * 4 + part];
+            }
+            k_sh[key * KSTRIDE + part * 2]     = v.xy;
+            k_sh[key * KSTRIDE + part * 2 + 1] = v.zw;
+        }
+        barrier();
+
+        if (ik < n_kv) {
+            f16vec4 kv[QUARTER];
+            [[unroll]] for (uint c = 0; c < QUARTER; ++c) {
+                const uvec2 u = k_sh[tid * KSTRIDE + c];
+                kv[c] = f16vec4(unpackFloat2x16(u.x), unpackFloat2x16(u.y));
+            }
+            [[unroll]] for (uint t = 0; t < MAX_T; ++t) {
+                if (t < n_tokens) {
+                    [[unroll]] for (uint h = 0; h < MAX_H; ++h) {
+                        if (h < n_heads) {
+                            const uint r = h * MAX_T + t;
+                            [[unroll]] for (uint c = 0; c < QUARTER; ++c) {
+                                qk[t][h] += float(dot(kv[c], q_sh[r][qtr * QUARTER + c]));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (ik >= n_kv) {
+        return;
+    }
+
+    [[unroll]] for (uint t = 0; t < MAX_T; ++t) {
+        if (t < n_tokens) {
+            float score = 0.0;
+            [[unroll]] for (uint h = 0; h < MAX_H; ++h) {
+                if (h < n_heads) {
+                    const uint r = h * MAX_T + t;
+                    score += max(qk[t][h], 0.0) * w_sh[r];
+                }
+            }
+            const uint mask_offset = ik + t * m_nb1 + (s % n_masks) * m_nb3;
+            dst[ik + t * d_nb1 + s * d_nb3] = score + float(mask[mask_offset]);
+        }
+    }
+}

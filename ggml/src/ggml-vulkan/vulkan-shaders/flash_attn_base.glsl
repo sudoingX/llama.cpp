@@ -113,7 +113,7 @@ layout (binding = 9) readonly buffer BI {int32_t data_bias_idx[];};
 
 #include "fa_types.glsl"
 
-#if defined(BFLOAT16)
+#if defined(BFLOAT16) || defined(O_F32)
 #define O_TYPE float
 #define O_TYPEV4 vec4
 #else

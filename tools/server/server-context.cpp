@@ -3477,9 +3477,21 @@ private:
         }
     };
 #else
+    // experimental (amd-qwen4-opt): times only with LLAMA_SRV_TIMING=1
     struct scoped_timer {
-        scoped_timer(int64_t &, int64_t &) {}
-        ~scoped_timer() {}
+        int64_t & t;
+        int64_t & n;
+        int64_t t_start;
+        scoped_timer(int64_t & t_, int64_t & n_) : t(t_), n(n_) {
+            static const bool on = getenv("LLAMA_SRV_TIMING") != nullptr;
+            t_start = on ? ggml_time_us() : 0;
+        }
+        ~scoped_timer() {
+            if (t_start != 0) {
+                t += ggml_time_us() - t_start;
+                n++;
+            }
+        }
     };
 #endif
 
@@ -3546,6 +3558,31 @@ private:
     }
 
     void update_slots() {
+        // experimental (amd-qwen4-opt): LLAMA_SRV_TIMING=1 splits the generation loop every 200 update_slots calls:
+        // pre_decode (drafting included), decode (synchronized), post_decode (accept, detokenize, send), and the gap
+        // between two calls (the task queue)
+        static const bool srv_tm = getenv("LLAMA_SRV_TIMING") != nullptr;
+        static int64_t srv_t_end = 0, srv_gap = 0, srv_n = 0, srv_pre0 = 0, srv_dec0 = 0, srv_post0 = 0, srv_tot = 0;
+        const int64_t srv_t0 = srv_tm ? ggml_time_us() : 0;
+        if (srv_tm && srv_t_end > 0) {
+            srv_gap += srv_t0 - srv_t_end;
+        }
+        struct srv_guard {
+            bool on; int64_t t0; int64_t & t_end; int64_t & tot; int64_t & n; int64_t & gap;
+            int64_t & pre0; int64_t & dec0; int64_t & post0;
+            const int64_t & t_pre; const int64_t & t_dec; const int64_t & t_post;
+            ~srv_guard() {
+                if (!on) { return; }
+                t_end = ggml_time_us();
+                tot += t_end - t0;
+                if (++n == 200) {
+                    LOG_WRN("srv timing over 200 update_slots (ms each): total %.3f = pre_decode %.3f + decode %.3f + post_decode %.3f; gap between calls %.3f\n",
+                            tot / 200000.0, (t_pre - pre0) / 200000.0, (t_dec - dec0) / 200000.0, (t_post - post0) / 200000.0, gap / 199000.0);
+                    n = 0; tot = 0; gap = 0; t_end = 0;
+                    pre0 = t_pre; dec0 = t_dec; post0 = t_post;
+                }
+            }
+        } srv_g { srv_tm, srv_t0, srv_t_end, srv_tot, srv_n, srv_gap, srv_pre0, srv_dec0, srv_post0, t_pre_decode, t_decode, t_post_decode };
 #ifdef DEBUG_TIMINGS
         static int64_t t_prev = 0;
         int64_t t_start = ggml_time_us();
@@ -3647,6 +3684,10 @@ private:
                 bool ok = decode(n_batch, off);
 #ifdef DEBUG_TIMINGS
                 llama_synchronize(ctx_tgt);
+#else
+                if (srv_tm) {
+                    llama_synchronize(ctx_tgt);
+                }
 #endif
 
                 if (ok) {
@@ -3894,7 +3935,18 @@ private:
                             slot.spec_ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                         }
 
-                        slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
+                        // experimental (amd-qwen4-opt): LLAMA_SPEC_PROMPT_SKIP=1, when the MTP drafter is the only drafter,
+                        // skips this copy of the whole prompt on every round (a 4 MB vector and a 1M-step loop at 1M
+                        // tokens, on the critical path between the verify and the drafts); the MTP drafter never reads it
+                        static const bool spec_prompt_skip = getenv("LLAMA_SPEC_PROMPT_SKIP") != nullptr &&
+                                atoi(getenv("LLAMA_SPEC_PROMPT_SKIP")) != 0 &&
+                                std::all_of(params_base.speculative.types.begin(), params_base.speculative.types.end(),
+                                    [](common_speculative_type t) {
+                                        return t == COMMON_SPECULATIVE_TYPE_NONE || t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP;
+                                    });
+                        if (!spec_prompt_skip) {
+                            slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
+                        }
 
                         const bool spec_reject = slot.use_spec_rejection();
 
@@ -3979,6 +4031,16 @@ private:
         // process in chunks of params.n_batch
         int32_t n_batch  = llama_n_batch(ctx_tgt);
         int32_t n_ubatch = llama_n_ubatch(ctx_tgt);
+
+        // experimental (amd-qwen4-opt): with LLAMA_UBATCH_ALIGN=A the prompt checkpoints go where an -ub A run puts them,
+        // so the batches, and the ubatches the aligned split cuts from them, end on the same tokens
+        int32_t n_ubatch_ckpt = n_ubatch;
+        {
+            static const int32_t ub_align = getenv("LLAMA_UBATCH_ALIGN") ? atoi(getenv("LLAMA_UBATCH_ALIGN")) : 0;
+            if (ub_align > 0 && n_ubatch > ub_align && n_ubatch % ub_align == 0) {
+                n_ubatch_ckpt = ub_align;
+            }
+        }
 
         auto & alora_scale       = batch.alora_scale;
         auto & alora_disabled_id = batch.alora_disabled_id;
@@ -4499,7 +4561,7 @@ private:
                         //  - 4
                         // ref: https://github.com/ggml-org/llama.cpp/pull/20288
                         if (do_checkpoint) {
-                            static const int checkpoint_offsets[] = {4 + n_ubatch, 4};
+                            static const int checkpoint_offsets[] = {4 + n_ubatch_ckpt, 4};
 
                             bool should_break = false;
                             for (int offset : checkpoint_offsets) {
@@ -4520,7 +4582,7 @@ private:
 
                     const auto n_tokens_start = slot.prompt.n_tokens() - n_tokens_cur;
 
-                    const bool near_prompt_end = slot.task->n_tokens() < slot.prompt.n_tokens() + n_ubatch;
+                    const bool near_prompt_end = slot.task->n_tokens() < slot.prompt.n_tokens() + n_ubatch_ckpt;
 
                     const bool is_user_start = spans.is_user_start(n_tokens_start);
                     const bool is_last_user_message = n_tokens_start == last_user_pos;

@@ -224,8 +224,12 @@ void fl_rescale(inout coopmat<ACC_TYPE, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAc
 void main() {
     init_indices();
 
+    // experimental (amd-qwen4-opt): head pack (GGML_VK_FA_FLIP_HEADPACK). gqa_ratio > 1 never reached this shader
+    // before; here it means the workgroup holds the 16 tokens gqa_iq1 * 16.. of gqa_ratio Q heads, one per subgroup
+    const bool fl_hp = p.gqa_ratio > 1;
+
     // Head-major workgroup order for many row tiles: co-resident workgroups share a row tile, so they stay in KV lockstep
-    if (FLIP_DIRECT && p.k_num == 1 && !USE_SPARSE && gl_NumWorkGroups.x >= 16) {
+    if (FLIP_DIRECT && !fl_hp && p.k_num == 1 && !USE_SPARSE && gl_NumWorkGroups.x >= 16) {
         const uint32_t lin = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
         i = lin / gl_NumWorkGroups.y;
         iq2 = lin % gl_NumWorkGroups.y;
@@ -237,13 +241,14 @@ void main() {
     const uint32_t lane = gl_SubgroupInvocationID;
     const uint32_t lr = lane / FL_LPR;
     const uint32_t lc = lane % FL_LPR;
-    const uint32_t row0 = i * Br + sg * 16;
+    const uint32_t row0 = fl_hp ? gqa_iq1 * 16 : i * Br + sg * 16;
+    const uint32_t hq = fl_hp ? iq2 + sg : iq2;
     const uint32_t myrow = row0 + lr;
 
     const uint32_t ss_base = sg * 16 * fl_sstride;
     const uint32_t a_base = sg * 16 * fl_astride;
 
-    const uint32_t q_offset = (iq2 * p.nb02 + iq3 * p.nb03) / 4;
+    const uint32_t q_offset = (hq * p.nb02 + iq3 * p.nb03) / 4;
 
     // Q (scaled) -> coopmat A registers, staged through this subgroup's A slab
     coopmat<FLOAT_TYPE, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> Qa[HSK_pad / 16];
@@ -281,19 +286,19 @@ void main() {
 
     float slope_v = 1.0;
     if (p.max_bias > 0.0f) {
-        slope_v = float(perElemOpComputeSlope(0, 0, ACC_TYPE(0), iq2));
+        slope_v = float(perElemOpComputeSlope(0, 0, ACC_TYPE(0), hq));
     }
 
     const uint32_t k_offset = (ik2 * p.nb12 + ik3 * p.nb13) / FaBlockBytesK;
     const uint32_t v_offset = (iv2 * p.nb22 + iv3 * p.nb23) / FaBlockBytesV;
     uint32_t m_offset = 0;
     const uint32_t mo_stride = CEIL_DIV(KV, 16 * Bc);
-    fl_mo_offset = mo_stride * i;
+    fl_mo_offset = mo_stride * (fl_hp ? gqa_iq1 : i);
     fl_mo_idx = ~0u;
     fl_mo_word = 0;
     if (p.nem2 != 1 || p.nem3 != 1) {
-        m_offset += ((iq3 % p.nem3) * p.nem2 + (iq2 % p.nem2)) * p.nem1 * KV;
-        fl_mo_offset += ((iq3 % p.nem3) * p.nem2 + (iq2 % p.nem2)) * CEIL_DIV(p.nem1, Br) * mo_stride;
+        m_offset += ((iq3 % p.nem3) * p.nem2 + (hq % p.nem2)) * p.nem1 * KV;
+        fl_mo_offset += ((iq3 % p.nem3) * p.nem2 + (hq % p.nem2)) * CEIL_DIV(p.nem1, fl_hp ? 16u : Br) * mo_stride;
     }
 
     uint32_t j = (FLIP_DIRECT && row0 >= N) ? end_j : fl_next_tile(start_j);
@@ -450,15 +455,15 @@ void main() {
     float oscale = 1.0;
     uint32_t o_row_offset;
     if (p.k_num > 1) {
-        o_row_offset = HSV * p.ne1 * (split_k_index + p.k_num * (myrow + p.ne2 * iq3)) / 4 + iq2 * HSV / 4;
+        o_row_offset = HSV * p.ne1 * (split_k_index + p.k_num * (myrow + p.ne2 * iq3)) / 4 + hq * HSV / 4;
         if (myrow < N && lc == 0) {
             const uint32_t lm_offset = HSV * p.ne1 * p.k_num * p.ne2 * p.ne3 + p.ne1 * 2 * (split_k_index + p.k_num * (myrow + p.ne2 * iq3));
-            data_o[lm_offset + iq2] = D_TYPE(L);
-            data_o[lm_offset + p.ne1 + iq2] = D_TYPE(M);
+            data_o[lm_offset + hq] = D_TYPE(L);
+            data_o[lm_offset + p.ne1 + hq] = D_TYPE(M);
         }
     } else {
         if ((p.mask_n_head_log2 & SINK_ENABLE_BIT) != 0) {
-            const float sink = float(perElemOpGetSink(0, 0u, ACC_TYPE(0), iq2));
+            const float sink = float(perElemOpGetSink(0, 0u, ACC_TYPE(0), hq));
             float ms = 1.0f;
             float vs = 1.0f;
             if (sink > M) {
@@ -470,7 +475,7 @@ void main() {
             oscale = ms;
         }
         oscale *= (L == 0.0) ? 0.0 : (1.0 / L);
-        o_row_offset = (iq3 * p.ne2 * p.ne1 * HSV + iq2 * HSV + myrow * p.ne1 * HSV) / 4;
+        o_row_offset = (iq3 * p.ne2 * p.ne1 * HSV + hq * HSV + myrow * p.ne1 * HSV) / 4;
     }
 
     [[unroll]] for (uint32_t t = 0; t < HSV_pad / 16; ++t) {

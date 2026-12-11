@@ -37,6 +37,14 @@ layout (push_constant) uniform parameter
     uint ne12;
     uint broadcast2;
     uint broadcast3;
+#if defined(HC_DOWN) || defined(HC_UP_PRE)
+    // experimental (amd-qwen4-opt): HC_DOWN: scale and bias of the SCALE op, rows that also get silu, silu column stride
+    //                               HC_UP_PRE: the HC_PRE scale, unused, n_embd (stream row stride), column stride of x
+    float hc_scale;
+    float hc_bias;
+    uint hc_n;
+    uint hc_stride;
+#endif
 #endif
 } p;
 
@@ -112,6 +120,19 @@ void reduce_result(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t 
     }
 
     if (tid == 0) {
+#if defined(HC_DOWN)
+        // scale.comp (x * param1 + param2) for every row, then unary.comp op_silu for the first hc_n rows
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+                const float y = float(temp[j][n]) * p.hc_scale + p.hc_bias;
+                data_d[j*p.batch_stride_d + d_offset + first_row + n] = D_TYPE(y);
+                if (first_row + n < p.hc_n) {
+                    data_s[j*p.hc_stride + first_row + n] = D_TYPE(y / (1.0f + exp(-y)));
+                }
+            }
+        }
+        return;
+#endif
         [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
             [[unroll]] for (uint n = 0; n < num_rows; ++n) {
                 APPLY_WEIGHT_SCALE(temp[j][n], first_row + n);

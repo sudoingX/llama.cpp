@@ -1,0 +1,156 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// experimental (amd-qwen4-opt): GGML_VK_LI_RB=1, the 64-key x 64-token prefill tile of lightning_indexer.comp
+// (LI_BT=64) with each invocation scoring 4 keys x 4 tokens instead of 1 key x 16 tokens, so one key or query load
+// from shared memory feeds 4 dot products instead of 1 or 16 loads feeding 16. f16 keys only. Each score keeps the
+// expression and the order of lightning_indexer.comp, so the values should be bit-identical (checked by test_li).
+
+#define HEAD_SIZE 128
+#define WG_SIZE   256
+#define BK        64
+#define BT        64
+#define RK        4
+#define RT        4
+#define NKG       (BK / RK)
+#define NTG       (BT / RT)
+
+layout(local_size_x = WG_SIZE, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer QBuf { float q[]; };
+layout(binding = 1) readonly buffer KBufF16 { float16_t k_f16[]; };
+layout(binding = 1) readonly buffer KBufF16V4 { f16vec4 k_f16v4[]; };
+layout(binding = 2) readonly buffer WBuf { float weights[]; };
+layout(binding = 3) readonly buffer MBuf { float16_t mask[]; };
+layout(binding = 4) writeonly buffer DstBuf { float dst[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint n_kv;
+    uint n_heads;
+    uint n_tokens;
+    uint n_masks;
+    uint q_nb1;
+    uint q_nb2;
+    uint q_nb3;
+    uint k_nb2;
+    uint k_nb3;
+    uint w_nb1;
+    uint w_nb3;
+    uint m_nb1;
+    uint m_nb3;
+    uint d_nb1;
+    uint d_nb3;
+};
+
+// both tiles padded by one vec4 a row, so the 16 key rows or 4 query rows a wave reads sit in distinct banks
+shared f16vec4 k_tile[BK][HEAD_SIZE / 4 + 1];
+shared f16vec4 q_tile[BT][HEAD_SIZE / 4 + 1];
+shared float   w_tile[BT];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint ik0 = gl_WorkGroupID.x * BK;
+    const uint t0  = gl_WorkGroupID.y * BT;
+    const uint s   = gl_WorkGroupID.z;
+
+    // the f16 key staging of lightning_indexer.comp (k strides are bytes, 2 per element)
+    [[unroll]] for (uint i = tid; i < BK * HEAD_SIZE / 4; i += WG_SIZE) {
+        const uint r = i / (HEAD_SIZE / 4);
+        const uint c4 = i % (HEAD_SIZE / 4);
+
+        vec4 v = vec4(0.0);
+        if (ik0 + r < n_kv) {
+            const uint k_offset = (ik0 + r) * k_nb2 + s * k_nb3;
+            const uint e = k_offset / 2 + c4 * 4;
+            if ((e & 3u) == 0u) {
+                v = vec4(k_f16v4[e >> 2]);
+            } else {
+                v = vec4(k_f16[e], k_f16[e + 1], k_f16[e + 2], k_f16[e + 3]);
+            }
+        }
+
+        k_tile[r][c4] = f16vec4(v);
+    }
+
+    // keys kg + NKG * a, tokens tg + NTG * b
+    const uint kg = tid % NKG;
+    const uint tg = tid / NKG;
+
+    float score[RK][RT];
+    [[unroll]] for (uint a = 0; a < RK; ++a) {
+        [[unroll]] for (uint b = 0; b < RT; ++b) {
+            score[a][b] = 0.0;
+        }
+    }
+
+    for (uint h = 0; h < n_heads; ++h) {
+        // the previous head is fully consumed and, on the first pass, the key tile is complete
+        barrier();
+
+        [[unroll]] for (uint i = tid; i < BT * HEAD_SIZE / 4; i += WG_SIZE) {
+            const uint r = i / (HEAD_SIZE / 4);
+            const uint c4 = i % (HEAD_SIZE / 4);
+            const uint t = t0 + r;
+
+            vec4 v = vec4(0.0);
+            if (t < n_tokens) {
+                const uint q_base = h * q_nb1 + t * q_nb2 + s * q_nb3 + c4 * 4;
+                v = vec4(q[q_base], q[q_base + 1], q[q_base + 2], q[q_base + 3]);
+            }
+            q_tile[r][c4] = f16vec4(v);
+        }
+
+        if (tid < BT) {
+            const uint t = t0 + tid;
+            w_tile[tid] = t < n_tokens ? weights[h + t * w_nb1 + s * w_nb3] : 0.0;
+        }
+
+        barrier();
+
+        float qk[RK][RT];
+        [[unroll]] for (uint a = 0; a < RK; ++a) {
+            [[unroll]] for (uint b = 0; b < RT; ++b) {
+                qk[a][b] = 0.0;
+            }
+        }
+
+        [[unroll]] for (uint c4 = 0; c4 < HEAD_SIZE / 4; ++c4) {
+            f16vec4 kv[RK];
+            f16vec4 qv[RT];
+            [[unroll]] for (uint a = 0; a < RK; ++a) {
+                kv[a] = k_tile[kg + NKG * a][c4];
+            }
+            [[unroll]] for (uint b = 0; b < RT; ++b) {
+                qv[b] = q_tile[tg + NTG * b][c4];
+            }
+            [[unroll]] for (uint a = 0; a < RK; ++a) {
+                [[unroll]] for (uint b = 0; b < RT; ++b) {
+                    qk[a][b] += float(dot(kv[a], qv[b]));
+                }
+            }
+        }
+
+        [[unroll]] for (uint a = 0; a < RK; ++a) {
+            [[unroll]] for (uint b = 0; b < RT; ++b) {
+                score[a][b] += max(qk[a][b], 0.0) * w_tile[tg + NTG * b];
+            }
+        }
+    }
+
+    [[unroll]] for (uint a = 0; a < RK; ++a) {
+        const uint ik = ik0 + kg + NKG * a;
+        if (ik >= n_kv) {
+            continue;
+        }
+        [[unroll]] for (uint b = 0; b < RT; ++b) {
+            const uint t = t0 + tg + NTG * b;
+            if (t < n_tokens) {
+                const uint mask_offset = ik + t * m_nb1 + (s % n_masks) * m_nb3;
+                dst[ik + t * d_nb1 + s * d_nb3] = score[a][b] + float(mask[mask_offset]);
+            }
+        }
+    }
+}

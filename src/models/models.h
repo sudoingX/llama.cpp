@@ -3142,6 +3142,7 @@ struct llama_model_qwen4exp : public llama_model_base {
     llama_model_qwen4exp(const struct llama_model_params & params) : llama_model_base(params) {}
 
     class llm_graph_input_kpool;
+    class llm_graph_input_attn_window; // experimental (amd-qwen4-opt), see LLAMA_DRAFT_ATTN_WINDOW
 
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
@@ -3197,6 +3198,17 @@ struct llama_model_qwen4exp : public llama_model_base {
 
         // the QSA layers share one set of k-pool inputs, see llama_memory_hybrid_idx
         llm_graph_input_kpool * build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb);
+
+        // experimental (amd-qwen4-opt): attention over the newest cells only, set by the MTP draft graph
+        llm_graph_input_attn_window * inp_attn_window = nullptr;
+
+        ggml_tensor * build_attn_window(
+        llm_graph_input_attn_kv * inp,
+                    ggml_tensor * q_cur,
+                    ggml_tensor * k_cur,
+                    ggml_tensor * v_cur,
+                          float   kq_scale,
+                            int   il);
 
         // QSA: the additive mask [n_kv, n_tokens] of the top blocks and the tail
         ggml_tensor * build_qsa_sel(

@@ -70,7 +70,7 @@ const uint32_t osh_stride = row_split * MatBr / 4;
 shared O_TYPEV4 pvsh[q_tiles > 1 ? 2 : Br * osh_stride];
 
 shared vec4 occupancy_limiter[LIMIT_OCCUPANCY_SHMEM > 0 ? LIMIT_OCCUPANCY_SHMEM : 1];
-#if defined(FLOAT16) && !defined(ACC_TYPE_MAX)
+#if defined(FLOAT16) && !defined(ACC_TYPE_MAX) && !defined(O_F32)
 const uint32_t pv_per_acc = 2;
 O_TYPEV4 pvsh_load(const uint32_t i) {
     if (q_tiles == 1) {
@@ -801,7 +801,7 @@ void main() {
         [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
             Of[r][d_local] *= O_TYPE(Lfrcp[r]);
 #if defined(FLOAT_TYPE_MAX)
-            Of[r][d_local] = clamp(Of[r][d_local], -FLOAT_TYPE_MAX, FLOAT_TYPE_MAX);
+            Of[r][d_local] = clamp(Of[r][d_local], O_TYPE(-FLOAT_TYPE_MAX), O_TYPE(FLOAT_TYPE_MAX));
 #endif
         }
     }

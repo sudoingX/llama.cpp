@@ -183,7 +183,8 @@ bool common_debug_cb_eval(struct ggml_tensor * t, bool ask, void * user_data) {
 
     if (!ggml_is_quantized(t->type) && matches_filter) {
         uint8_t * data = is_host ? (uint8_t *) t->data : pimpl->data.data();
-        common_debug_print_tensor(data, t->type, t->ne, t->nb, 3, pimpl->abort_on_nan);
+        // experimental (amd-qwen4-opt): LLAMA_DEBUG_PRINT_N widens the printed rows
+        common_debug_print_tensor(data, t->type, t->ne, t->nb, getenv("LLAMA_DEBUG_PRINT_N") ? atoi(getenv("LLAMA_DEBUG_PRINT_N")) : 3, pimpl->abort_on_nan);
     }
 
     return true;

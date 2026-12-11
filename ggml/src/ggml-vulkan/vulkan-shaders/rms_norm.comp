@@ -55,6 +55,12 @@ layout (constant_id = 1) const bool do_multiply = false;
 #if RMS_NORM_ADD_FUSION
 layout (constant_id = 2) const bool do_post_multiply = false;
 #endif
+// experimental (amd-qwen4-opt): rms_norm -> scale fused, value*param2 + bits(param3) as scale.comp computes it
+layout (constant_id = 5) const bool do_post_scale = false;
+#if RMS_NORM_ADD_FUSION
+// experimental (amd-qwen4-opt): data_c multiplies instead of adds (rms_norm -> mul -> mul)
+layout (constant_id = 6) const bool c_is_mul = false;
+#endif
 
 shared FLOAT_TYPE sumsh[BLOCK_SIZE];
 
@@ -158,7 +164,11 @@ void rms_norm(uint num_iters) {
                         }
                         FLOAT_TYPE value = scale * FLOAT_TYPE(A_TO_FLOAT(data_a[a_offset + col])) * FLOAT_TYPE(B_TO_FLOAT(data_b[b_offset + fastmod(col, p.ne10)]));
 #if RMS_NORM_ADD_FUSION
-                        value += FLOAT_TYPE(C_TO_FLOAT(data_c[d_offset + col]));
+                        if (c_is_mul) {
+                            value *= FLOAT_TYPE(C_TO_FLOAT(data_c[d_offset + col]));
+                        } else {
+                            value += FLOAT_TYPE(C_TO_FLOAT(data_c[d_offset + col]));
+                        }
                         if (do_post_multiply) {
                             value *= FLOAT_TYPE(data_e[0]);
                         }
@@ -172,7 +182,11 @@ void rms_norm(uint num_iters) {
                         }
                         FLOAT_TYPE value = scale * FLOAT_TYPE(A_TO_FLOAT(data_a[a_offset + col])) * FLOAT_TYPE(B_TO_FLOAT(data_b[b_offset + col]));
 #if RMS_NORM_ADD_FUSION
-                        value += FLOAT_TYPE(C_TO_FLOAT(data_c[d_offset + col]));
+                        if (c_is_mul) {
+                            value *= FLOAT_TYPE(C_TO_FLOAT(data_c[d_offset + col]));
+                        } else {
+                            value += FLOAT_TYPE(C_TO_FLOAT(data_c[d_offset + col]));
+                        }
                         if (do_post_multiply) {
                             value *= FLOAT_TYPE(data_e[0]);
                         }
@@ -185,7 +199,12 @@ void rms_norm(uint num_iters) {
                     if (col >= ncols) {
                         continue;
                     }
-                    data_d[d_offset + col] = FLOAT_TO_D(scale * FLOAT_TYPE(A_TO_FLOAT(data_a[a_offset + col])));
+                    if (do_post_scale) {
+                        const FLOAT_TYPE value = scale * FLOAT_TYPE(A_TO_FLOAT(data_a[a_offset + col]));
+                        data_d[d_offset + col] = FLOAT_TO_D(value * FLOAT_TYPE(p.param2) + FLOAT_TYPE(intBitsToFloat(p.param3)));
+                    } else {
+                        data_d[d_offset + col] = FLOAT_TO_D(scale * FLOAT_TYPE(A_TO_FLOAT(data_a[a_offset + col])));
+                    }
                 }
             }
 #endif

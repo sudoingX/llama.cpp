@@ -12769,6 +12769,13 @@ static const ggml_type other_types[] = {
 static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     std::vector<std::unique_ptr<test_case>> test_cases;
     std::default_random_engine rng(0);
+    // experimental (amd-qwen4-opt): QSA decode top-k shapes (GGML_VK_TOPK_CHUNKED), run with -o TOP_K -p 512
+    for (int64_t nc : {16400, 32832, 131200, 262208}) {
+        for (int64_t nr : {1, 4, 5}) {
+            test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {nc, nr, 1, 1}, 512));
+        }
+    }
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {131200, 4, 1, 1}, 512, true));
 
     // unary ops
     test_cases.emplace_back(new test_unary_softplus_neg());
@@ -16701,6 +16708,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 // Test cases for performance evaluation: should be representative of real-world use cases
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
+
+    // experimental (amd-qwen4-opt): Qwen4-35B-A3B decode and MTP-verify shapes, run with -p qwen4 style filters
+    for (int n : {1, 2, 3, 4, 5}) {
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, 256, 8, false, 512, n, 2048));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, 256, 8, false, 2048, n, 512));
+        for (auto mk : std::vector<std::pair<int64_t, int64_t>>{{260, 8192}, {8192, 256}, {512, 2048}, {2048, 4096}, {12288, 2048}, {2048, 512}, {8192, 2048}, {64, 2048}}) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, mk.first, n, mk.second, {1, 1}, {1, 1}));
+        }
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 256, n, 2048, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 512, n, 2048, {1, 1}, {1, 1}));
+    }
 
     test_cases.emplace_back(new test_timestep_embedding());
     test_cases.emplace_back(new test_timestep_embedding(GGML_TYPE_F32, {32769, 1, 1, 1}, 4096, 10000));

@@ -854,6 +854,9 @@ struct llama_model {
     struct ggml_tensor * output_norm_b   = nullptr;
     struct ggml_tensor * output          = nullptr;
     struct ggml_tensor * output_b        = nullptr;
+    // experimental (amd-qwen4-opt): a trimmed output head for MTP drafts, built at load from LLAMA_DRAFT_VOCAB
+    struct ggml_tensor * output_draft     = nullptr; // [n_embd, n_kept], the output rows of the kept token ids
+    struct ggml_tensor * output_draft_ids = nullptr; // I32 [n_kept], the kept token ids
     struct ggml_tensor * output_norm_enc = nullptr;
 
     // NextN/MTP model-level projections
@@ -1148,6 +1151,8 @@ struct llama_model_base : public llama_model {
 
     // helper: make the prism.hadamard rotation and sign tensors for the folded weights
     void load_tensors_hadamard();
+    void load_tensors_draft_head();
+    void load_tensors_draft_layer(); // experimental (amd-qwen4-opt): LLAMA_DRAFT_LAYER_TYPE
 
     // helper: read the SWA pattern as one flag per layer, or as a period expanded by set_swa_pattern
     void load_swa_pattern(llama_model_loader & ml, uint32_t n_pattern, bool dense_first = false);

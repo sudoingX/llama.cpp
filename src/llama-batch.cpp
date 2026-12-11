@@ -701,6 +701,18 @@ llama_ubatch llama_batch_allocr::split_simple(uint32_t n_ubatch) {
 
     std::vector<int32_t> idxs;
 
+    // experimental (amd-qwen4-opt): LLAMA_UBATCH_ALIGN=A, take only whole A-token pieces while more than A remain,
+    // the ubatches an n_ubatch = A run makes, merged (pair with GGML_VK_SPLITK_REF_N=A)
+    uint32_t n_ubatch_eff = n_ubatch;
+    {
+        static const uint32_t ub_align = getenv("LLAMA_UBATCH_ALIGN") ? (uint32_t) atoi(getenv("LLAMA_UBATCH_ALIGN")) : 0;
+        if (ub_align > 0 && n_ubatch > ub_align && n_ubatch % ub_align == 0) {
+            const uint32_t rem  = (uint32_t) (used.size() - cur_idx);
+            const uint32_t full = std::min(n_ubatch / ub_align, rem / ub_align) * ub_align;
+            n_ubatch_eff = full > 0 ? full : rem;
+        }
+    }
+
     while (true) {
         idxs.push_back(cur_idx);
 
@@ -713,7 +725,7 @@ llama_ubatch llama_batch_allocr::split_simple(uint32_t n_ubatch) {
             break;
         }
 
-        if (idxs.size() >= n_ubatch) {
+        if (idxs.size() >= n_ubatch_eff) {
             break;
         }
     }
@@ -780,6 +792,40 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
         }
     }
 
+    // experimental (amd-qwen4-opt): LLAMA_UBATCH_ALIGN=A, for one sequence set cut the ubatch into the ubatches an
+    // n_ubatch = A run would make (the same n_keep_tail rule) and merge only runs of full A-token ones, so every token
+    // sits in a ubatch of the same size class as at n_ubatch = A (pair with GGML_VK_SPLITK_REF_N=A)
+    uint32_t n_ubatch_eff = n_ubatch;
+    {
+        static const uint32_t ub_align = getenv("LLAMA_UBATCH_ALIGN") ? (uint32_t) atoi(getenv("LLAMA_UBATCH_ALIGN")) : 0;
+        if (ub_align > 0 && n_seqs == 1 && n_ubatch > ub_align && n_ubatch % ub_align == 0) {
+            uint32_t rem = (uint32_t) (seq_set_map[cur_seq_set[0]].size() - cur_idx[0]);
+            auto ref_take = [&](uint32_t r) {
+                uint32_t take = std::min(ub_align, r);
+                const uint32_t after = r - take;
+                if (n_keep_tail > 0 && after > 0 && after < n_keep_tail) {
+                    take = take + after <= ub_align ? take + after : r - n_keep_tail;
+                }
+                return take;
+            };
+            uint32_t total = 0;
+            while (rem > 0 && total + ub_align <= n_ubatch) {
+                const uint32_t t = ref_take(rem);
+                if (t != ub_align) {
+                    if (total == 0) {
+                        total = t;
+                    }
+                    break;
+                }
+                total += t;
+                rem   -= t;
+            }
+            if (total > 0) {
+                n_ubatch_eff = total;
+            }
+        }
+    }
+
     // the list of batch indices for each sequence set
     // at the end we will concat these to get the final ubatch
     std::vector<idx_vec_t> idxs_per_seq(n_seqs);
@@ -811,7 +857,7 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
             ++cur_idx[s];
         }
 
-        if  ((idxs_per_seq[0].size() + 1)*n_seqs > n_ubatch) {
+        if  ((idxs_per_seq[0].size() + 1)*n_seqs > n_ubatch_eff) {
             break;
         }
     }
@@ -910,13 +956,25 @@ llama_ubatch llama_batch_allocr::split_seq(uint32_t n_ubatch) {
 
     std::vector<int32_t> idxs;
 
+    // experimental (amd-qwen4-opt): LLAMA_UBATCH_ALIGN=A, take only whole A-token pieces while more than A remain,
+    // the ubatches an n_ubatch = A run makes, merged (pair with GGML_VK_SPLITK_REF_N=A)
+    uint32_t n_ubatch_eff = n_ubatch;
+    {
+        static const uint32_t ub_align = getenv("LLAMA_UBATCH_ALIGN") ? (uint32_t) atoi(getenv("LLAMA_UBATCH_ALIGN")) : 0;
+        if (ub_align > 0 && n_ubatch > ub_align && n_ubatch % ub_align == 0) {
+            const uint32_t rem  = (uint32_t) (get_n_tokens() - n_used);
+            const uint32_t full = std::min(n_ubatch / ub_align, rem / ub_align) * ub_align;
+            n_ubatch_eff = full > 0 ? full : std::min(rem, n_ubatch);
+        }
+    }
+
     while (true) {
         idxs.push_back(cur_idx);
 
         used[cur_idx] = true;
         ++n_used;
 
-        if (idxs.size() >= n_ubatch) {
+        if (idxs.size() >= n_ubatch_eff) {
             break;
         }
 

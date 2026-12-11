@@ -760,6 +760,9 @@ void llama_context::sched_new(const sched_params & params) {
         return;
     }
 
+    sched_alt.reset();
+    sched_alt_owner = nullptr;
+
     sched.reset(ggml_backend_sched_new(
             backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload));
 
@@ -789,7 +792,7 @@ void llama_context::sched_reserve() {
 
     LLAMA_LOG_DEBUG("%s: max_nodes = %zu\n", __func__, max_nodes);
 
-    gf_res_prev_active = nullptr;
+    gf_res_prev_active = nullptr; sched_alt_owner = nullptr;
 
     gf_res_reserve->set_max_nodes(max_nodes);
     gf_res_reserve->reset();
@@ -1044,7 +1047,7 @@ bool llama_context::memory_update(bool optimize) {
         for (auto & res : gf_res_prev) {
             res->reset();
         }
-        gf_res_prev_active = nullptr;
+        gf_res_prev_active = nullptr; sched_alt_owner = nullptr;
 
         if (!mctx->apply()) {
             LLAMA_LOG_ERROR("%s: failed to apply memory update\n", __func__);
@@ -1836,11 +1839,39 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
     const auto gparams = graph_params(res, ubatch, mctx, gtype);
 
+    // experimental (amd-qwen4-opt): LLAMA_GRAPH_TIMING=1 prints the rebuild cost split per context every 400 ubatches
+    static const bool gt_on = getenv("LLAMA_GRAPH_TIMING") != nullptr;
+    const int64_t gt_t0 = gt_on ? ggml_time_us() : 0;
+    int64_t gt_t1 = gt_t0, gt_t2 = gt_t0;
+    bool gt_rebuild = false;
+
+    static const bool two_sched_env = getenv("LLAMA_MTP_TWO_SCHED") != nullptr && atoi(getenv("LLAMA_MTP_TWO_SCHED")) != 0;
+    const bool two_sched = two_sched_env && !graph_reuse_disable && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP;
+
     if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams)) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
         n_reused++;
+    } else if (two_sched && sched_alt && sched_alt_owner == res && res->can_reuse(gparams)) {
+        // the graph of this slot is still allocated in the second scheduler: swap and reuse it
+        std::swap(sched, sched_alt);
+        std::swap(gf_res_prev_active, sched_alt_owner);
+
+        n_reused++;
     } else {
+        gt_rebuild = true;
+        if (two_sched && gf_res_prev_active != nullptr && gf_res_prev_active != res) {
+            // keep the other slot's graph allocated where it is, build this one in the other scheduler
+            if (!sched_alt) {
+                sched_alt.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(),
+                        sched_params_cur.max_nodes, sched_params_cur.parallel, sched_params_cur.op_offload));
+                ggml_backend_sched_set_copy_callback(sched_alt.get(), sched_copy_experts, this);
+                ggml_backend_sched_set_realloc_callback(sched_alt.get(), sched_graph_realloc, this);
+                LLAMA_LOG_WARN("%s: experimental: second scheduler for this MTP draft context (LLAMA_MTP_TWO_SCHED)\n", __func__);
+            }
+            std::swap(sched, sched_alt);
+            std::swap(gf_res_prev_active, sched_alt_owner);
+        }
         gf_res_prev_active = nullptr;
         res->reset();
 
@@ -1850,6 +1881,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         //const auto t_start_us = ggml_time_us();
 
         gf = model.build_graph(gparams);
+        gt_t1 = gt_on ? ggml_time_us() : 0;
 
         //LLAMA_LOG_INFO("graph build time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
 
@@ -1864,9 +1896,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             ret = GGML_STATUS_ALLOC_FAILED;
             return nullptr;
         }
+        gt_t2 = gt_on ? ggml_time_us() : 0;
 
         gf_res_prev_active = res;
     }
+    const int64_t gt_t3 = gt_on ? ggml_time_us() : 0;
 
     // set the input data for the input tensors
     {
@@ -1878,11 +1912,40 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
 
+    const int64_t gt_t4 = gt_on ? ggml_time_us() : 0;
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
         return nullptr;
+    }
+
+    if (gt_on) {
+        const int64_t gt_t5 = ggml_time_us();
+        gt_stat[0] += 1;
+        if (gt_rebuild) {
+            gt_stat[1] += 1;
+            gt_stat[2] += gt_t1 - gt_t0;
+            gt_stat[3] += gt_t2 - gt_t1;
+        } else {
+            gt_stat[4] += gt_t3 - gt_t0;
+        }
+        gt_stat[5] += gt_t4 - gt_t3;
+        gt_stat[6] += gt_t5 - gt_t4;
+        if (ubatch.n_tokens >= 64) {
+            // prefill ubatches: one line each (build and alloc only when rebuilt)
+            LLAMA_LOG_WARN("graph timing ctx %p ubatch %u tokens: %s build %.3f + alloc %.3f ms, set_inputs %.3f ms, compute call %.3f ms\n",
+                    (void *) this, ubatch.n_tokens, gt_rebuild ? "rebuild" : "reuse", (gt_t1 - gt_t0) / 1000.0, (gt_t2 - gt_t1) / 1000.0,
+                    (gt_t4 - gt_t3) / 1000.0, (gt_t5 - gt_t4) / 1000.0);
+        }
+        if (gt_stat[0] == 400) {
+            const double nr = std::max<int64_t>(1, gt_stat[1]), nu = std::max<int64_t>(1, gt_stat[0] - gt_stat[1]);
+            LLAMA_LOG_WARN("graph timing ctx %p over 400 ubatches: %lld rebuilds, build %.3f + alloc %.3f ms each; reuse check %.3f ms; "
+                    "set_inputs %.3f ms, compute call %.3f ms per ubatch\n", (void *) this, (long long) gt_stat[1],
+                    gt_stat[2] / 1000.0 / nr, gt_stat[3] / 1000.0 / nr, gt_stat[4] / 1000.0 / nu,
+                    gt_stat[5] / 1000.0 / 400, gt_stat[6] / 1000.0 / 400);
+            for (auto & v : gt_stat) { v = 0; }
+        }
     }
 
     ret = GGML_STATUS_SUCCESS;
@@ -2288,8 +2351,35 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     llama_memory_context_ptr mctx;
 
+    // experimental (amd-qwen4-opt): LLAMA_UBATCH_MASK_CAP, keep the f16 [n_kv, n_ubatch] attention mask under the
+    // device buffer limit (beyond it attention falls back to the CPU); whole LLAMA_UBATCH_ALIGN pieces only
+    uint32_t n_ubatch_dec = cparams.n_ubatch;
+    {
+        static const char * cap_env = getenv("LLAMA_UBATCH_MASK_CAP");
+        static const int64_t cap_bytes = cap_env ? (atoll(cap_env) > 1 ? atoll(cap_env) : (int64_t) 4227858432) : 0; // 4 GiB - 64 MiB
+        static uint32_t last_cap = 0;
+        if (cap_bytes > 0) {
+            llama_pos pmax = -1;
+            for (uint32_t s = 0; s < cparams.n_seq_max; ++s) {
+                pmax = std::max(pmax, balloc->seq_pos_max((llama_seq_id) s));
+            }
+            static const int64_t align = getenv("LLAMA_UBATCH_ALIGN") && atoi(getenv("LLAMA_UBATCH_ALIGN")) > 0 ? atoi(getenv("LLAMA_UBATCH_ALIGN")) : 512;
+            const int64_t n_kv_est = GGML_PAD((int64_t) pmax + 1, 256) + 256;
+            int64_t ub_max = cap_bytes / (2 * n_kv_est);
+            ub_max = std::max<int64_t>((ub_max / align) * align, align);
+            if (ub_max < (int64_t) n_ubatch_dec) {
+                n_ubatch_dec = (uint32_t) ub_max;
+            }
+            if (n_ubatch_dec != last_cap && n_ubatch_dec != cparams.n_ubatch) {
+                LLAMA_LOG_WARN("%s: LLAMA_UBATCH_MASK_CAP: ubatch %u at positions up to %d (mask under %lld bytes)\n",
+                        __func__, n_ubatch_dec, (int) pmax, (long long) cap_bytes);
+            }
+            last_cap = n_ubatch_dec;
+        }
+    }
+
     while (true) {
-        mctx = memory->init_batch(*balloc, cparams.n_ubatch, embd_all);
+        mctx = memory->init_batch(*balloc, n_ubatch_dec, embd_all);
         if (!mctx) {
             return -2;
         }
@@ -3049,7 +3139,7 @@ ggml_cgraph * llama_context::graph_reserve(
     for (auto & res : gf_res_prev) {
         res->reset();
     }
-    gf_res_prev_active = nullptr;
+    gf_res_prev_active = nullptr; sched_alt_owner = nullptr;
 
     // store the n_outputs as it is, and restore it afterwards
     // TODO: not sure if needed, might simplify in the future by removing this
@@ -4366,7 +4456,7 @@ void llama_context::opt_epoch_iter(
             const auto gparams = graph_params(res, ubatch, mctx.get(), ctx_type_to_graph_type(cparams.ctx_type));
 
             // the optimizer graph is allocated outside sched, so the next decode must rebuild
-            gf_res_prev_active = nullptr;
+            gf_res_prev_active = nullptr; sched_alt_owner = nullptr;
             res->reset();
 
             auto * gf = model.build_graph(gparams);

@@ -1,0 +1,98 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// experimental (amd-qwen4-opt): the lightning indexer for a few tokens at a time (MTP verify and draft steps).
+// One invocation scores one key for every token and head: the key goes from global memory straight into registers,
+// with all of its loads in flight at once, and the queries are staged once per workgroup instead of once per head.
+// Each score is the expression of lightning_indexer.comp evaluated in the same order, so the scores are bit-identical.
+
+#define HEAD_SIZE 128
+#define WG_SIZE   256
+#define MAX_T     8
+#define MAX_H     4
+
+layout(local_size_x = WG_SIZE, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer QBuf { float q[]; };
+layout(binding = 1) readonly buffer KBufF16V4 { f16vec4 k_f16v4[]; };
+layout(binding = 2) readonly buffer WBuf { float weights[]; };
+layout(binding = 3) readonly buffer MBuf { float16_t mask[]; };
+layout(binding = 4) writeonly buffer DstBuf { float dst[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint n_kv;
+    uint n_heads;
+    uint n_tokens;
+    uint n_masks;
+    uint q_nb1;
+    uint q_nb2;
+    uint q_nb3;
+    uint k_nb2;
+    uint k_nb3;
+    uint w_nb1;
+    uint w_nb3;
+    uint m_nb1;
+    uint m_nb3;
+    uint d_nb1;
+    uint d_nb3;
+};
+
+// row h*MAX_T + t holds head h of token t
+shared f16vec4 q_sh[MAX_H * MAX_T][HEAD_SIZE / 4];
+shared float   w_sh[MAX_H * MAX_T];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint ik  = gl_WorkGroupID.x * WG_SIZE + tid;
+    const uint s   = gl_WorkGroupID.z;
+
+    // every head of every token, converted to f16 like the query tile of the full kernel
+    [[unroll]] for (uint i = tid; i < MAX_H * MAX_T * HEAD_SIZE / 4; i += WG_SIZE) {
+        const uint r  = i / (HEAD_SIZE / 4);
+        const uint c4 = i % (HEAD_SIZE / 4);
+        const uint h  = r / MAX_T;
+        const uint t  = r % MAX_T;
+
+        vec4 v = vec4(0.0);
+        if (h < n_heads && t < n_tokens) {
+            const uint q_base = h * q_nb1 + t * q_nb2 + s * q_nb3 + c4 * 4;
+            v = vec4(q[q_base], q[q_base + 1], q[q_base + 2], q[q_base + 3]);
+        }
+        q_sh[r][c4] = f16vec4(v);
+    }
+    if (tid < MAX_H * MAX_T) {
+        const uint h = tid / MAX_T;
+        const uint t = tid % MAX_T;
+        w_sh[tid] = (h < n_heads && t < n_tokens) ? weights[h + t * w_nb1 + s * w_nb3] : 0.0;
+    }
+
+    barrier();
+
+    if (ik >= n_kv) {
+        return;
+    }
+
+    // the whole key in 8-byte loads, the dispatch checks that the rows are 8-byte aligned
+    const uint e4 = (ik * k_nb2 + s * k_nb3) / 8;
+    f16vec4 kv[HEAD_SIZE / 4];
+    [[unroll]] for (uint c4 = 0; c4 < HEAD_SIZE / 4; ++c4) {
+        kv[c4] = k_f16v4[e4 + c4];
+    }
+
+    [[dont_unroll]] for (uint t = 0; t < n_tokens; ++t) {
+        float score = 0.0;
+        [[dont_unroll]] for (uint h = 0; h < n_heads; ++h) {
+            const uint r = h * MAX_T + t;
+            float qk = 0.0;
+            [[unroll]] for (uint c4 = 0; c4 < HEAD_SIZE / 4; ++c4) {
+                qk += float(dot(kv[c4], q_sh[r][c4]));
+            }
+            score += max(qk, 0.0) * w_sh[r];
+        }
+        const uint mask_offset = ik + t * m_nb1 + (s % n_masks) * m_nb3;
+        dst[ik + t * d_nb1 + s * d_nb3] = score + float(mask[mask_offset]);
+    }
+}

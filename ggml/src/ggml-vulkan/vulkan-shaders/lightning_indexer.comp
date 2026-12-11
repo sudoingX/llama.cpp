@@ -20,7 +20,12 @@ layout(constant_id = 1) const uint FaBlockBytesK = 4;
 #define HEAD_SIZE 128
 #define WG_SIZE   256
 #define BK        64
-#define BT        8
+// experimental (amd-qwen4-opt): LI_BT=32 or 64 builds wider token tiles, so a prefill ubatch reloads each key
+// tile 4 or 8 times less often; every score keeps its own expression and order, so the values do not change
+#ifndef LI_BT
+#define LI_BT 8
+#endif
+#define BT        LI_BT
 #define TS        (WG_SIZE / BK)
 #define TPI       (BT / TS)
 
@@ -28,6 +33,7 @@ layout(local_size_x = WG_SIZE, local_size_y = 1, local_size_z = 1) in;
 
 layout(binding = 0) readonly buffer QBuf { float q[]; };
 layout(binding = 1) readonly buffer KBufF16 { float16_t k_f16[]; };
+layout(binding = 1) readonly buffer KBufF16V4 { f16vec4 k_f16v4[]; }; // experimental (amd-qwen4-opt): 8-byte key loads
 layout(binding = 1) readonly buffer KBufF32 { float k_f32[]; };
 layout(binding = 1) readonly buffer KBufBF16 { uint16_t k_bf16[]; };
 layout(binding = 2) readonly buffer WBuf { float weights[]; };
@@ -82,7 +88,12 @@ void main() {
             const uint e = k_offset / k_elem_bytes + c4 * 4;
 
             if (FaTypeK == GGML_TYPE_F16) {
-                v = vec4(k_f16[e], k_f16[e + 1], k_f16[e + 2], k_f16[e + 3]);
+                // one 8-byte load when the 4 halves are aligned (the in-place pooled view always is), else 4 loads
+                if ((e & 3u) == 0u) {
+                    v = vec4(k_f16v4[e >> 2]);
+                } else {
+                    v = vec4(k_f16[e], k_f16[e + 1], k_f16[e + 2], k_f16[e + 3]);
+                }
             } else if (FaTypeK == GGML_TYPE_F32) {
                 v = vec4(k_f32[e], k_f32[e + 1], k_f32[e + 2], k_f32[e + 3]);
             } else if (FaTypeK == GGML_TYPE_BF16) {

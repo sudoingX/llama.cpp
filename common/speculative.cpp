@@ -1997,6 +1997,24 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     int32_t n_batch_tgt = 0;
     std::vector<int32_t> verify_row0; // [n_seq] device row of the first verify row, see verify_h_rows
 
+    // experimental (amd-qwen4-opt): LLAMA_MTP_MERGE=1 defers the catch-up of a verify batch to draft(). Once accept()
+    // reports n_acc, one decode takes the accepted drafts d1..d_acc and the new token, paired with the target h rows
+    // 0..n_acc still on the device, and replaces both the catch-up over all verify rows and the first draft step. The
+    // catch-up's row 0 only rewrote what the previous first draft step had written, and its rejected rows were removed.
+    bool merge_catchup = false;
+    // experimental: LLAMA_MTP_TIMING=1 wall-clock counters, printed every 200 rounds
+    bool    tm_on = false;
+    int64_t tm_proc = 0, tm_step0 = 0, tm_steps = 0, tm_draft = 0, tm_round = 0, tm_last = 0, tm_gap = 0;
+    int     tm_n = 0, tm_nsteps = 0;
+    std::vector<int32_t>      mrg_n_rows;    // [n_seq] rows of the deferred verify batch, 0 if none
+    std::vector<int32_t>      mrg_row0;      // [n_seq] device row of its first row
+    std::vector<llama_pos>    mrg_pos0;      // [n_seq] position of its first row
+    std::vector<llama_tokens> mrg_tok;       // [n_seq] its tokens
+    std::vector<int32_t>      mrg_n_acc;     // [n_seq] accepted drafts from accept(), -1 until then
+    std::vector<llama_token>  last_dft_id;   // [n_seq] the last draft(): first token, its position and the drafts,
+    std::vector<llama_pos>    last_dft_pos0; //         to recognize the target batch that verifies them
+    std::vector<llama_tokens> last_dft_toks;
+
     common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_MTP, n_seq, params.draft.n_max)
         , params(params.draft)
@@ -2084,6 +2102,20 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
         }
         SPC_TRC("- target h rows on the device: %s\n", dev_rows ? "yes" : "no");
+
+        merge_catchup = dev_rows && getenv("LLAMA_MTP_MERGE") != nullptr && atoi(getenv("LLAMA_MTP_MERGE")) != 0;
+        mrg_n_rows.assign(n_seq, 0);
+        mrg_row0.assign(n_seq, -1);
+        mrg_pos0.assign(n_seq, 0);
+        mrg_tok.assign(n_seq, {});
+        mrg_n_acc.assign(n_seq, -1);
+        last_dft_id.assign(n_seq, LLAMA_TOKEN_NULL);
+        last_dft_pos0.assign(n_seq, -1);
+        last_dft_toks.assign(n_seq, {});
+        if (merge_catchup) {
+            SPC_WRN("%s", "experimental: MTP catch-up merged into the first draft step (LLAMA_MTP_MERGE)\n");
+        }
+        tm_on = getenv("LLAMA_MTP_TIMING") != nullptr;
     }
 
     ~common_speculative_impl_draft_mtp() override {
@@ -2126,6 +2158,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     }
 
     bool process(const common_batch & batch_in) override {
+        const int64_t tm_t0 = tm_on ? ggml_time_us() : 0;
+        struct tm_guard { int64_t & acc; int64_t t0; bool on; ~tm_guard() { if (on) { acc += ggml_time_us() - t0; } } } tm_g { tm_proc, tm_t0, tm_on };
         if (batch_in.size() <= 0) {
             return true;
         }
@@ -2149,6 +2183,36 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     }
                 }
             }
+        }
+
+        // experimental (amd-qwen4-opt): a sequence whose rows are exactly the id_last + drafts of the last draft() is a
+        // verify batch, its catch-up waits for draft(); any other batch drops deferred rows and catches up now
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            mrg_n_rows[seq_id] = 0;
+            mrg_n_acc[seq_id]  = -1;
+            const auto & dt = last_dft_toks[seq_id];
+            if (!merge_catchup || i_batch_beg[seq_id] < 0 || dt.empty()) {
+                last_dft_toks[seq_id].clear();
+                continue;
+            }
+            const int32_t k0 = i_batch_beg[seq_id];
+            const int32_t nr = i_batch_end[seq_id] - k0 + 1;
+            bool ok = nr == 1 + (int32_t) dt.size() && nr <= n_batch_tgt &&
+                      batch_in.tokens[k0].id == last_dft_id[seq_id] && batch_in.tokens[k0].pos[0] == last_dft_pos0[seq_id];
+            for (int32_t j = 1; ok && j < nr; ++j) {
+                const auto & t = batch_in.tokens[k0 + j];
+                ok = t.seq_id == seq_id && t.id == dt[j - 1] && t.pos[0] == last_dft_pos0[seq_id] + j;
+            }
+            if (ok) {
+                mrg_n_rows[seq_id] = nr;
+                mrg_row0[seq_id]   = k0;
+                mrg_pos0[seq_id]   = batch_in.tokens[k0].pos[0];
+                mrg_tok[seq_id].resize(nr);
+                for (int32_t j = 0; j < nr; ++j) {
+                    mrg_tok[seq_id][j] = batch_in.tokens[k0 + j].id;
+                }
+            }
+            last_dft_toks[seq_id].clear();
         }
 
         auto * ctx_tgt = this->params.ctx_tgt;
@@ -2182,6 +2246,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
                 const llama_seq_id seq_id = t.seq_id;
 
+                if (mrg_n_rows[seq_id] > 0) {
+                    continue; // experimental: deferred to draft()
+                }
+
                 // vision tokens carry an embedding instead of an id
                 const int32_t idx = t.id != LLAMA_TOKEN_NULL
                     ? batch.add(t.id, t.pos[0], seq_id, false)
@@ -2214,7 +2282,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     llama_set_nextn_layer_offset(ctx_dft, head);
                 }
 
-                const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+                const int32_t rc = batch.size() > 0 ? llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get()) : 0;
                 if (rc != 0) {
                     SPC_ERR("llama_process(ctx_dft) head=%d failed rc=%d (pos=%d)\n",
                             head, (int) rc, (int) batch_in.tokens[0].pos[0]);
@@ -2273,6 +2341,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     }
 
     void draft(common_speculative_draft_params_vec & dparams) override {
+        const int64_t tm_d0 = tm_on ? ggml_time_us() : 0;
+        if (tm_on && tm_last > 0) {
+            tm_round += tm_d0 - tm_last;
+        }
         auto & ctx_dft = params.ctx_dft;
 
         batch.clear();
@@ -2283,6 +2355,27 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
+
+            // experimental (amd-qwen4-opt): the deferred verify rows go first: t0 at pos0 with pending_h of the previous
+            // round (device row n_batch_tgt + seq_id, uploaded by process()), then the accepted drafts with the target
+            // h rows 0..n_acc-1; the new token below takes row n_acc. The server drops the draft chain's cells from
+            // pos0 right after drafting and the rejected ones after accept, the seq_rm here only makes sure
+            int32_t n_acc_m = -1;
+            if (merge_catchup && mrg_n_rows[seq_id] > 0 && mrg_n_acc[seq_id] >= 0 &&
+                    (!dp.drafting || dp.pos0 == mrg_pos0[seq_id] + mrg_n_acc[seq_id] + 1)) {
+                n_acc_m = mrg_n_acc[seq_id];
+                llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, mrg_pos0[seq_id], -1);
+                for (int32_t j = 0; j <= n_acc_m; ++j) {
+                    const int32_t idx = batch.add(mrg_tok[seq_id][j], mrg_pos0[seq_id] + j, seq_id, false);
+                    batch.set_embd_state_row(idx, j == 0 ? n_batch_tgt + seq_id : mrg_row0[seq_id] + j - 1);
+                }
+            } else if (merge_catchup && mrg_n_rows[seq_id] > 0) {
+                SPC_WRN("seq %d: deferred catch-up dropped (n_acc=%d, pos0=%d, expected %d)\n", (int) seq_id,
+                        (int) mrg_n_acc[seq_id], (int) dp.pos0, (int) (mrg_pos0[seq_id] + mrg_n_acc[seq_id] + 1));
+            }
+            mrg_n_rows[seq_id] = 0;
+            mrg_n_acc[seq_id]  = -1;
+            last_dft_toks[seq_id].clear();
 
             if (!dp.drafting) {
                 continue;
@@ -2306,13 +2399,31 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
 
             const int32_t idx = batch.add(dp.id_last, dp.pos0, seq_id, true);
-            batch.set_embd_state(idx, { pending_h[seq_id].data(), 1, (size_t) n_embd });
+            if (merge_catchup) {
+                // one batch, device rows only: the verify row n_acc, or pending_h uploaded the way process() does
+                if (n_acc_m >= 0) {
+                    batch.set_embd_state_row(idx, mrg_row0[seq_id] + n_acc_m);
+                } else {
+                    llama_set_embeddings_nextn_rows(params.ctx_tgt, n_batch_tgt + seq_id, 1, pending_h[seq_id].data());
+                    batch.set_embd_state_row(idx, n_batch_tgt + seq_id);
+                }
+            } else {
+                batch.set_embd_state(idx, { pending_h[seq_id].data(), 1, (size_t) n_embd });
+            }
 
             i_last[seq_id] = idx;
 
             if (chain_heads) {
                 chain_h[seq_id].assign(pending_h[seq_id].begin(), pending_h[seq_id].end());
             }
+        }
+
+        if (n_drafting == 0 && batch.size() > 0) {
+            // experimental: deferred rows only, no sequence drafts this round, keep the draft KV in step
+            if (llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+                SPC_ERR("%s", "llama_process of the deferred catch-up rows failed\n");
+            }
+            batch.clear();
         }
 
         int i = 0;
@@ -2334,11 +2445,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 llama_set_nextn_layer_offset(ctx_dft, i);
             }
 
+            const int64_t tm_s0 = tm_on ? ggml_time_us() : 0;
             int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
             if (ret != 0) {
                 SPC_ERR("llama_process[%d] returned %d\n", i, ret);
                 break;
             }
+            // the sampling below reads the step's output, so the step is timed through its first sample
+            int64_t * tm_acc = i == 0 ? &tm_step0 : &tm_steps;
 
             // rebuild the batch for the next step: the growing-KV paths re-add only the
             // new token (the KV already holds the prefix), while chained heads re-add the
@@ -2415,6 +2529,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 }
             }
 
+            if (tm_on) {
+                *tm_acc += ggml_time_us() - tm_s0;
+                tm_nsteps++;
+            }
+
             if (batch.size() == 0) {
                 break;
             }
@@ -2435,6 +2554,26 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             if (dp.result->size() < (size_t) params.n_min) {
                 dp.result->clear();
             }
+
+            // experimental: the target batch that verifies these drafts starts with id_last at pos0
+            if (merge_catchup && !dp.result->empty()) {
+                last_dft_id[seq_id]   = dp.id_last;
+                last_dft_pos0[seq_id] = dp.pos0;
+                last_dft_toks[seq_id] = *dp.result;
+            }
+        }
+        if (tm_on) {
+            tm_last   = ggml_time_us();
+            tm_draft += tm_last - tm_d0;
+            if (++tm_n == 200) {
+                SPC_WRN("timing over %d rounds (ms per round): whole round %.3f, process() %.3f, draft() %.3f = step 0 %.3f + "
+                        "%.2f other steps %.3f\n", tm_n, tm_round / 1000.0 / (tm_n - 1), tm_proc / 1000.0 / tm_n,
+                        tm_draft / 1000.0 / tm_n, tm_step0 / 1000.0 / tm_n, (double) (tm_nsteps - tm_n) / tm_n,
+                        tm_steps / 1000.0 / tm_n);
+                tm_proc = tm_step0 = tm_steps = tm_draft = tm_round = 0;
+                tm_n = tm_nsteps = 0;
+                tm_last = 0;
+            }
         }
     }
 
@@ -2449,6 +2588,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
 
         const int32_t i_h = std::min<int32_t>(n_accepted, n_rows - 1);
+        if (mrg_n_rows[seq_id] > 0) {
+            mrg_n_acc[seq_id] = std::min<int32_t>(i_h, mrg_n_rows[seq_id] - 1);
+        }
         if (dev_rows) {
             // process() already fetched the last row
             if (i_h != n_rows - 1) {
@@ -3309,6 +3451,22 @@ common_speculative_init_result::common_speculative_init_result(
         model_path = params.model.path;
 
         LOG_INF("%s: creating MTP draft context against the target model '%s'\n", __func__, model_path.c_str());
+
+        // experimental (amd-qwen4-opt): LLAMA_MTP_KV_TYPE=<f16|q8_0|q4_0> stores the draft context's K/V in that type;
+        // only the drafts can change, the verify still decides every token
+        if (const char * kvt = getenv("LLAMA_MTP_KV_TYPE")) {
+            ggml_type t = GGML_TYPE_COUNT;
+            for (ggml_type c : { GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_BF16 }) {
+                if (strcmp(kvt, ggml_type_name(c)) == 0) { t = c; }
+            }
+            if (t != GGML_TYPE_COUNT) {
+                cparams.type_k = t;
+                cparams.type_v = t;
+                LOG_WRN("%s: experimental: MTP draft context K/V as %s (LLAMA_MTP_KV_TYPE)\n", __func__, ggml_type_name(t));
+            } else {
+                LOG_WRN("%s: LLAMA_MTP_KV_TYPE=%s not one of f16, q8_0, q4_0, bf16, ignored\n", __func__, kvt);
+            }
+        }
 
         llama_context * ctx_dft = llama_init_from_model(model_tgt, cparams);
         if (ctx_dft == nullptr) {

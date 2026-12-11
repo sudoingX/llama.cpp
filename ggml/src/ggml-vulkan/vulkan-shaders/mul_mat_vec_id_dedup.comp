@@ -1,0 +1,282 @@
+#version 450
+
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+
+// experimental (amd-qwen4-opt): MUL_MAT_ID matrix-vector product for a batch of tokens (an MTP verify batch)
+// that reads each routed expert's weights once.
+//
+// The stock path dispatches mul_mat_vec.comp once per token, so an expert that several tokens of the batch route to
+// is read once per token. Here one dispatch covers the batch: workgroup (row block, pair) with pair = token*nei0 + slot.
+// The pairs that share an expert are grouped in chunks of up to MAX_COLS in pair order, the first pair of a chunk
+// computes the rows for every pair of the chunk (one weight read, one dot product per pair) and the rest exit.
+//
+// The grouping is one subgroup ballot (lane q compares pair q's expert id), so a workgroup is exactly one subgroup and
+// the batch has at most one subgroup of pairs (host checks nei0*nei1 <= subgroup size).
+//
+// The per-row arithmetic is the K_PER_ITER 8 path of mul_mat_vec.comp, statement for statement, and the reduction is
+// its USE_SUBGROUP_ADD_NO_SHMEM one, so each output matches the per-token dispatch.
+// q8_0 weights, f32 activations and output, no fused epilogue (the host checks).
+
+#include "mul_mat_vec_iface.glsl"
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout (push_constant) uniform parameter
+{
+    uint ncols;
+    uint stride_a;
+    uint stride_b;
+    uint stride_d;
+
+    uint batch_stride_a;
+    uint batch_stride_b;
+    uint batch_stride_d;
+
+    uint fusion_flags;
+
+    uint nei0;
+    uint ne11;
+    uint nei1; // tokens in the batch, the per-token shader's expert_i1 slot
+    uint nbi1;
+} p;
+
+#include "dequant_funcs.glsl"
+
+layout (constant_id = 0) const uint BLOCK_SIZE = 32;
+layout (constant_id = 1) const uint NUM_ROWS = 1;
+
+#define K_PER_ITER 8
+#define MAX_PAIRS 64
+// pairs per chunk (one weight read): a token picks an expert at most once, so the batch size is enough
+layout (constant_id = 2) const uint MAX_COLS = 8;
+// 1: one specialized copy of the loop per column count (see main), 0: one generic copy
+layout (constant_id = 3) const uint SPECIALIZE = 1;
+// 1: one workgroup per row block walks every pair of the batch (GGML_VK_DEDUP_ROWMAJOR), 0: one workgroup per pair
+layout (constant_id = 4) const uint ROWMAJOR = 0;
+// this kernel handles only the experts picked by MULT_LO..MULT_HI pairs of the batch (GGML_VK_DEDUP_SPLIT)
+layout (constant_id = 5) const uint MULT_LO = 1;
+layout (constant_id = 6) const uint MULT_HI = 64;
+
+#ifdef FUSE_GLU
+// experimental (amd-qwen4-opt): the up projection of the same experts (same type and shape as A, the gate) is read in the
+// same pass, and the epilogue writes swiglu(gate, up) = silu(gate) * up with the expression of swiglu.comp
+layout (binding = 6) readonly buffer A2 {block_q8_0_packed16 data_a2_packed16[];};
+vec4 dequantize4_up(uint ib, uint iqs, uint a_offset) {
+    const i8vec2 v0 = unpack8(int32_t(data_a2_packed16[a_offset + ib].qs[iqs/2])).xy;
+    const i8vec2 v1 = unpack8(int32_t(data_a2_packed16[a_offset + ib].qs[iqs/2 + 1])).xy;
+    return vec4(v0.x, v0.y, v1.x, v1.y);
+}
+float get_d_up(uint ib, uint a_offset) {
+    return float(data_a2_packed16[a_offset + ib].d);
+}
+#define TEMP2_PARAM , inout FLOAT_TYPE temp2[MAX_COLS][NUM_ROWS]
+#define TEMP2_ARG , temp2
+#else
+#define TEMP2_PARAM
+#define TEMP2_ARG
+#endif
+
+void iter(inout FLOAT_TYPE temp[MAX_COLS][NUM_ROWS] TEMP2_PARAM, const uint first_row, const uint num_rows, const uint tid, const uint i,
+          const uint a_offset, const uint ncols_rt, const uint b_off[MAX_COLS]) {
+    const uint col = i*BLOCK_SIZE + K_PER_ITER*tid;
+    const uint iqs = (col%QUANT_K)/QUANT_R; // quant index
+    const uint iybs = col - col%QUANT_K; // y block start index
+    uint ibi = first_row*p.ncols;
+    [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+        const uint ib = (ibi + col)/QUANT_K; // block index
+        ibi += p.ncols;
+        vec4 v = dequantize4(ib, iqs, a_offset);
+        vec4 v2 = dequantize4(ib, iqs+(4/QUANT_R), a_offset);
+        const vec2 dm = get_dm(ib, a_offset);
+#ifdef FUSE_GLU
+        vec4 u = dequantize4_up(ib, iqs, a_offset);
+        vec4 u2 = dequantize4_up(ib, iqs+(4/QUANT_R), a_offset);
+        const float du = get_d_up(ib, a_offset);
+#endif
+        [[unroll]] for (uint j = 0; j < MAX_COLS; ++j) {
+            if (j < ncols_rt) {
+                const vec4 bv0 = vec4(data_b_v4[(b_off[j] + iybs + iqs) / 4]);
+                const vec4 bv1 = vec4(data_b_v4[(b_off[j] + iybs + iqs) / 4 + 1]);
+                FLOAT_TYPE rowtmp = dot(bv0, v);
+                rowtmp += dot(bv1, v2);
+                rowtmp *= dm.x;
+                temp[j][n] += rowtmp;
+#ifdef FUSE_GLU
+                FLOAT_TYPE rowtmp2 = dot(bv0, u);
+                rowtmp2 += dot(bv1, u2);
+                rowtmp2 *= du;
+                temp2[j][n] += rowtmp2;
+#endif
+            }
+        }
+    }
+}
+
+void compute_outputs(const uint first_row, const uint num_rows, const uint a_offset, const uint ncols_rt, const bool expert_skip,
+                     const uint b_off[MAX_COLS], const uint d_off[MAX_COLS]) {
+    const uint tid = gl_LocalInvocationID.x;
+
+    FLOAT_TYPE temp[MAX_COLS][NUM_ROWS];
+#ifdef FUSE_GLU
+    FLOAT_TYPE temp2[MAX_COLS][NUM_ROWS];
+#endif
+    [[unroll]] for (uint j = 0; j < MAX_COLS; ++j) {
+        [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
+            temp[j][n] = FLOAT_TYPE(0);
+#ifdef FUSE_GLU
+            temp2[j][n] = FLOAT_TYPE(0);
+#endif
+        }
+    }
+
+    uint num_iters = p.ncols / (K_PER_ITER * BLOCK_SIZE);
+    if (num_iters * K_PER_ITER * BLOCK_SIZE + K_PER_ITER*tid < p.ncols) {
+        num_iters++;
+    }
+
+    // the same partial unroll as mul_mat_vec.comp: 4, then 2, then the rest (keeps the loads of 4 iterations in flight)
+    uint i = 0;
+    uint unroll_count = 4;
+    uint unrolled_iters = num_iters & ~(unroll_count - 1);
+    while (i < unrolled_iters) {
+        [[unroll]] for (uint k = 0; k < 4; ++k) {
+            iter(temp TEMP2_ARG, first_row, num_rows, tid, i*K_PER_ITER, a_offset, ncols_rt, b_off);
+            i++;
+        }
+    }
+    unroll_count = 2;
+    unrolled_iters = num_iters & ~(unroll_count - 1);
+    while (i < unrolled_iters) {
+        [[unroll]] for (uint k = 0; k < 2; ++k) {
+            iter(temp TEMP2_ARG, first_row, num_rows, tid, i*K_PER_ITER, a_offset, ncols_rt, b_off);
+            i++;
+        }
+    }
+    while (i < num_iters) {
+        iter(temp TEMP2_ARG, first_row, num_rows, tid, i*K_PER_ITER, a_offset, ncols_rt, b_off);
+        i++;
+    }
+
+    [[unroll]] for (uint j = 0; j < MAX_COLS; ++j) {
+        if (j < ncols_rt) {
+            [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+                temp[j][n] = subgroupAdd(temp[j][n]);
+#ifdef FUSE_GLU
+                temp2[j][n] = subgroupAdd(temp2[j][n]);
+#endif
+            }
+        }
+    }
+
+    if (tid == 0) {
+        [[unroll]] for (uint j = 0; j < MAX_COLS; ++j) {
+            if (j < ncols_rt) {
+                [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+#ifdef FUSE_GLU
+                    const FLOAT_TYPE g = expert_skip ? FLOAT_TYPE(0) : temp[j][n];
+                    const FLOAT_TYPE uv = expert_skip ? FLOAT_TYPE(0) : temp2[j][n];
+                    data_d[d_off[j] + first_row + n] = D_TYPE(g / (1.0f + exp(-g)) * uv);
+#else
+                    data_d[d_off[j] + first_row + n] = D_TYPE(expert_skip ? FLOAT_TYPE(0) : temp[j][n]);
+#endif
+                }
+            }
+        }
+    }
+}
+
+void do_pair(const uint pair, const uint first_row) {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint n_pairs = p.nei0 * p.nei1;
+
+    const int e = data_ids[(pair % p.nei0) + (pair / p.nei0) * p.nbi1];
+    bool match = false;
+    if (tid < n_pairs) {
+        match = data_ids[(tid % p.nei0) + (tid / p.nei0) * p.nbi1] == e;
+    }
+    const uvec4 bal = subgroupBallot(match);
+    if (MULT_LO > 1 || MULT_HI < 64) {
+        const uint mult = bitCount(bal.x) + bitCount(bal.y);
+        if (mult < MULT_LO || mult > MULT_HI) {
+            return;
+        }
+    }
+
+    // occurrences of this expert before this pair: the pair opens a chunk when that count is a multiple of MAX_COLS
+    const uint before = pair < 32 ? bitCount(bal.x & ((1u << pair) - 1u))
+                                  : bitCount(bal.x) + bitCount(bal.y & ((1u << (pair - 32)) - 1u));
+    if (before % MAX_COLS != 0) {
+        return;
+    }
+
+    // the chunk: the next MAX_COLS occurrences from this pair on
+    uint rem_lo = pair < 32 ? bal.x & ~((1u << pair) - 1u) : 0u;
+    uint rem_hi = pair < 32 ? bal.y : bal.y & ~((1u << (pair - 32)) - 1u);
+    uint ncols_rt = 0;
+    uint b_off[MAX_COLS];
+    uint d_off[MAX_COLS];
+    [[unroll]] for (uint j = 0; j < MAX_COLS; ++j) {
+        b_off[j] = 0;
+        d_off[j] = 0;
+        if (rem_lo != 0u || rem_hi != 0u) {
+            uint q;
+            if (rem_lo != 0u) {
+                q = uint(findLSB(rem_lo));
+                rem_lo &= rem_lo - 1u;
+            } else {
+                q = 32u + uint(findLSB(rem_hi));
+                rem_hi &= rem_hi - 1u;
+            }
+            const uint t = q / p.nei0;
+            const uint s = q % p.nei0;
+            b_off[j] = (s % p.ne11) * p.stride_b + t * p.batch_stride_b;
+            d_off[j] = s * p.stride_d + t * p.batch_stride_d;
+            ncols_rt = j + 1;
+        }
+    }
+
+    const bool expert_skip = e < 0; // an id of -1 skips the slot, its rows are zeroed
+    const uint a_offset = uint(max(e, 0)) * (p.batch_stride_a / QUANT_K);
+
+    // do NUM_ROWS at a time, unless there aren't enough remaining rows
+    if (first_row + NUM_ROWS <= p.stride_d) {
+        if (SPECIALIZE != 0) {
+            // ncols_rt is uniform: a literal count per case lets the compiler fold every column test after inlining,
+            // so each case runs branch-free like the stock shader with NUM_COLS columns
+            switch (ncols_rt) {
+                case 1: compute_outputs(first_row, NUM_ROWS, a_offset, 1, expert_skip, b_off, d_off); break;
+                case 2: compute_outputs(first_row, NUM_ROWS, a_offset, 2, expert_skip, b_off, d_off); break;
+                case 3: compute_outputs(first_row, NUM_ROWS, a_offset, 3, expert_skip, b_off, d_off); break;
+                case 4: compute_outputs(first_row, NUM_ROWS, a_offset, 4, expert_skip, b_off, d_off); break;
+                case 5: compute_outputs(first_row, NUM_ROWS, a_offset, 5, expert_skip, b_off, d_off); break;
+                default: compute_outputs(first_row, NUM_ROWS, a_offset, ncols_rt, expert_skip, b_off, d_off); break;
+            }
+        } else {
+            compute_outputs(first_row, NUM_ROWS, a_offset, ncols_rt, expert_skip, b_off, d_off);
+        }
+    } else {
+        compute_outputs(first_row, min(NUM_ROWS, p.stride_d - first_row), a_offset, ncols_rt, expert_skip, b_off, d_off);
+    }
+}
+
+void main() {
+    const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
+    if (first_row >= p.stride_d) {
+        return;
+    }
+    if (ROWMAJOR != 0) {
+        // every pair of the batch in pair order; the pairs that do not open a chunk return from do_pair at once
+        const uint n_pairs = p.nei0 * p.nei1;
+        for (uint pair = 0; pair < n_pairs; ++pair) {
+            do_pair(pair, first_row);
+        }
+    } else {
+        do_pair(gl_WorkGroupID.y, first_row);
+    }
+}
