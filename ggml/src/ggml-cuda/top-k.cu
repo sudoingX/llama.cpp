@@ -2,6 +2,7 @@
 #include "common-reduce.cuh"
 #include "argsort.cuh"
 #include "top-k.cuh"
+#include "kopt-qsa.cuh"
 
 // Adjusted implementation thresholds from #28547, can be overridden at build time
 #ifndef GGML_CUDA_TOP_K_NCOLS_THRESHOLD_BITONIC
@@ -252,7 +253,7 @@ static __global__ void top_k_radix_gather(
 
 static void top_k_radix_cuda(
         ggml_cuda_pool & pool,
-        const float * src, int * dst, int ncols, int64_t nrows, int k, cudaStream_t stream) {
+        const float * src, int * dst, int ncols, int64_t nrows, int k, cudaStream_t stream, bool stock = false) {
     constexpr int BLOCK_SIZE = 256;
     constexpr int RADIX_BITS = 8;
     constexpr int NBINS = 1 << RADIX_BITS;
@@ -261,7 +262,14 @@ static void top_k_radix_cuda(
     const int block_cols = (int) (((int64_t) ncols + blocks_per_row * BLOCK_SIZE - 1) / (blocks_per_row * BLOCK_SIZE) * BLOCK_SIZE);
 
     // chunk the rows to bound the histogram memory to 64 MB
-    const int64_t chunk_nrows = ggml_cuda_chunk_nrows((size_t) blocks_per_row * NBINS * sizeof(int), nrows);
+    int64_t chunk_nrows = ggml_cuda_chunk_nrows((size_t) blocks_per_row * NBINS * sizeof(int), nrows);
+    // kopt: GGML_CUDA_KOPT_TOPK_CHUNK_MIB caps state + histograms of a chunk; blocks_per_row and block_cols
+    // depend only on ncols and each row has its own state and histograms, so every row selects the same set
+    const size_t kopt_cap = stock ? 0 : ggml_cuda_kopt_topk_chunk_bytes();
+    if (kopt_cap > 0) {
+        const size_t row_bytes = (size_t) blocks_per_row * NBINS * sizeof(int) + sizeof(top_k_radix_state);
+        chunk_nrows = std::min<int64_t>(chunk_nrows, std::max<int64_t>((int64_t) (kopt_cap / row_bytes), 1));
+    }
 
     ggml_cuda_pool_alloc<top_k_radix_state> states_alloc(pool, chunk_nrows);
     ggml_cuda_pool_alloc<int> histograms_alloc(pool, (size_t) chunk_nrows * blocks_per_row * NBINS);
@@ -319,6 +327,28 @@ static void top_k_argsort_cuda(
     }
 }
 
+// kopt: the radix path, or one launch where GGML_CUDA_KOPT_TOPK (2..64 rows) / GGML_CUDA_KOPT_TOPK1 (1 row) apply,
+// off by default; with GGML_CUDA_KOPT_QSA_CHECK the radix path also runs and the sets are compared
+// (with GGML_CUDA_KOPT_TOPK_CHUNK_MIB the reference is the uncapped stock radix)
+static void top_k_radix_or_kopt(ggml_backend_cuda_context & ctx, const float * src0_d, int * dst_d, int ncols, int64_t nrows, int k) {
+    ggml_cuda_pool & pool   = ctx.pool();
+    cudaStream_t     stream = ctx.stream();
+    if (ggml_cuda_kopt_topk(ctx, src0_d, dst_d, ncols, nrows, k)) {
+        if (ggml_cuda_kopt_qsa_check()) {
+            ggml_cuda_pool_alloc<int> ref(pool, nrows*k);
+            top_k_radix_cuda(pool, src0_d, ref.get(), ncols, nrows, k, stream, true);
+            ggml_cuda_kopt_check_sets(stream, dst_d, ref.get(), nrows, k, "topk");
+        }
+        return;
+    }
+    top_k_radix_cuda(pool, src0_d, dst_d, ncols, nrows, k, stream);
+    if (ggml_cuda_kopt_qsa_check() && ggml_cuda_kopt_topk_chunk_bytes() > 0) {
+        ggml_cuda_pool_alloc<int> ref(pool, nrows*k);
+        top_k_radix_cuda(pool, src0_d, ref.get(), ncols, nrows, k, stream, true);
+        ggml_cuda_kopt_check_sets(stream, dst_d, ref.get(), nrows, k, "topk_chunk");
+    }
+}
+
 void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0   = dst->src[0];
     const float *       src0_d = (const float *) src0->data;
@@ -357,7 +387,7 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     }
 
     if (nrows > GGML_CUDA_TOP_K_NROWS_THRESHOLD) {
-        top_k_radix_cuda(pool, src0_d, dst_d, ncols, nrows, k, stream);
+        top_k_radix_or_kopt(ctx, src0_d, dst_d, ncols, nrows, k);
         return;
     }
 
@@ -370,9 +400,9 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     if (ncols <= GGML_CUDA_TOP_K_NCOLS_THRESHOLD_ARGSORT) {
         top_k_argsort_cuda(pool, src0_d, dst_d, ncols, nrows, k, true, stream);
     } else {
-        top_k_radix_cuda(pool, src0_d, dst_d, ncols, nrows, k, stream);
+        top_k_radix_or_kopt(ctx, src0_d, dst_d, ncols, nrows, k);
     }
 #else                             // GGML_CUDA_USE_CUB
-    top_k_radix_cuda(pool, src0_d, dst_d, ncols, nrows, k, stream);
+    top_k_radix_or_kopt(ctx, src0_d, dst_d, ncols, nrows, k);
 #endif                            // CUB_TOP_K_AVAILABLE
 }

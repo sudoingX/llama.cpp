@@ -5,10 +5,14 @@
 #include "llama-io.h"
 #include "llama-model.h"
 
+#include "ggml-alloc.h"
+#include "ggml-backend.h"
+
 #include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <iterator>
+#include <map>
 #include <stdexcept>
 #include <type_traits>
 
@@ -71,7 +75,121 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
             model, no_alloc, hparams_idx, type_k, type_v, v_trans, offload, unified,
             kv_size, n_seq_max, n_swa, swa_type,
             nullptr, filter_idx, nullptr, nullptr, "idx_");
-    }()) {}
+    }()) {
+    // experimental: the dense pooled-key store, see get_kpool_dense
+    // kopt: opt-in here (LLAMA_KPOOL_DENSE=1), it was on by default on the Strix branch
+    const char * env_dense = getenv("LLAMA_KPOOL_DENSE");
+    const bool   dense_on  = env_dense != nullptr && atoi(env_dense) != 0;
+    if (mem_idx && dense_on && !no_alloc && hparams_idx.indexer_kpool > 0) {
+        kpool_dense_n_seq  = std::min<uint32_t>(n_seq_max, 16);
+        kpool_dense_n_rows = (int64_t) kv_size/hparams_idx.indexer_kpool + 128; // the padded read stays in its region
+        const int64_t n_rows_all = (int64_t) kpool_dense_n_seq*kpool_dense_n_rows + 1; // + the scratch row
+
+        std::map<ggml_backend_buffer_type_t, ggml_context *> ctx_map;
+        kpool_dense.assign(model.hparams.n_layer_all, nullptr); // the MTP layers sit past n_layer()
+        for (uint32_t il = 0; il < model.hparams.n_layer_all; ++il) {
+            if (!filter_idx(il)) {
+                continue;
+            }
+            ggml_tensor * k = nullptr;
+            try {
+                k = mem_idx->get_k_storage(il);
+            } catch (const std::out_of_range &) {
+                continue;
+            }
+            if (k == nullptr || k->buffer == nullptr) {
+                continue;
+            }
+            ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(k->buffer);
+            auto it = ctx_map.find(buft);
+            if (it == ctx_map.end()) {
+                ggml_init_params params = {
+                    /*.mem_size   =*/ size_t(model.hparams.n_layer_all + 1)*ggml_tensor_overhead(),
+                    /*.mem_buffer =*/ NULL,
+                    /*.no_alloc   =*/ true,
+                };
+                ggml_context * ctx = ggml_init(params);
+                kpool_dense_ctxs.emplace_back(ctx);
+                it = ctx_map.emplace(buft, ctx).first;
+            }
+            ggml_tensor * t = ggml_new_tensor_2d(it->second, k->type, hparams_idx.indexer_head_size, n_rows_all);
+            ggml_format_name(t, "kpool_dense_l%u", il);
+            kpool_dense[il] = t;
+        }
+        size_t total = 0;
+        for (auto & [buft, ctx] : ctx_map) {
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+            if (buf == nullptr) {
+                throw std::runtime_error("failed to allocate the dense pooled-key store");
+            }
+            // padded reads past a sequence's pools land on rows nobody wrote, keep them finite
+            ggml_backend_buffer_clear(buf, 0);
+            total += ggml_backend_buffer_get_size(buf);
+            kpool_dense_bufs.emplace_back(buf);
+        }
+        if (kpool_dense_bufs.empty()) {
+            kpool_dense.clear();
+            kpool_dense_n_seq  = 0;
+            kpool_dense_n_rows = 0;
+        } else {
+            kpool_dense_valid.assign(kpool_dense_n_seq, {});
+            kpool_dense_prefix.assign(kpool_dense_n_seq, 0);
+            LLAMA_LOG_INFO("%s: dense pooled-key store: %u seq x %lld rows, %.2f MiB\n", __func__,
+                    kpool_dense_n_seq, (long long) kpool_dense_n_rows, total/1024.0/1024.0);
+        }
+    }
+}
+
+ggml_tensor * llama_memory_hybrid_idx::get_kpool_dense(int32_t il) const {
+    return il >= 0 && (size_t) il < kpool_dense.size() ? kpool_dense[il] : nullptr;
+}
+
+int64_t llama_memory_hybrid_idx::kpool_dense_row(llama_seq_id s, uint32_t pi) const {
+    if (s < 0 || (uint32_t) s >= kpool_dense_n_seq || (int64_t) pi >= kpool_dense_n_rows) {
+        return kpool_dense_scratch();
+    }
+    return (int64_t) s*kpool_dense_n_rows + pi;
+}
+
+void llama_memory_hybrid_idx::kpool_dense_truncate(llama_seq_id s, size_t n_pools) {
+    if (s < 0 || (uint32_t) s >= kpool_dense_n_seq) {
+        return;
+    }
+    auto & v = kpool_dense_valid[s];
+    if (v.size() > n_pools) {
+        v.resize(n_pools);
+    }
+    kpool_dense_prefix[s] = std::min<uint32_t>(kpool_dense_prefix[s], (uint32_t) v.size());
+}
+
+void llama_memory_hybrid_idx::kpool_dense_mark(llama_seq_id s, uint32_t pi) {
+    if (s < 0 || (uint32_t) s >= kpool_dense_n_seq || (int64_t) pi >= kpool_dense_n_rows) {
+        return;
+    }
+    auto & v = kpool_dense_valid[s];
+    if (v.size() <= pi) {
+        v.resize((size_t) pi + 1, 0);
+    }
+    v[pi] = 1;
+}
+
+bool llama_memory_hybrid_idx::kpool_dense_ready(llama_seq_id s, uint32_t n_pools, const uint32_t * is_new, uint32_t gen) {
+    if (s < 0 || (uint32_t) s >= kpool_dense_n_seq || (int64_t) n_pools + 65 > kpool_dense_n_rows) {
+        return false;
+    }
+    const auto & v = kpool_dense_valid[s];
+    uint32_t &   p = kpool_dense_prefix[s];
+    p = std::min<uint32_t>(p, (uint32_t) v.size());
+    while (p < v.size() && v[p]) {
+        ++p;
+    }
+    for (uint32_t j = p; j < n_pools; ++j) {
+        if (!(j < v.size() && v[j]) && is_new[j] != gen) {
+            return false;
+        }
+    }
+    return true;
+}
 
 llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
     // note: repeats llama_memory_hybrid::init_batch, as the indexer needs the attention slot infos that the base context hides
@@ -254,6 +372,9 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid_idx::memory_bre
             mb[buft_size.first] += buft_size.second;
         }
     }
+    for (const auto & buf : kpool_dense_bufs) {
+        mb[ggml_backend_buffer_get_type(buf.get())] += ggml_backend_buffer_get_size(buf.get());
+    }
 
     return mb;
 }
@@ -364,6 +485,7 @@ struct llama_memory_hybrid_idx_context::kpool_state {
     uint32_t n_pool_ub   = 0; // pools of the ubatch's sequences, the only ones the indexer scores
     uint32_t n_new       = 0;
     uint32_t n_new_g     = 1; // graph size of the new pool list, stable across decode steps
+    int64_t  dense_row0  = -1; // experimental, see kpool_dense_row0
 };
 
 namespace {
@@ -413,6 +535,7 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
         // a non unified cache gives each sequence its own stream, with stream local cell indices
         if (!unified && s >= (llama_seq_id) n_stream_kv) {
             sq = kpool_layout::seq();
+            kpool_dense_truncate(s, 0);
             continue;
         }
 
@@ -448,6 +571,9 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
             sq.j_next  = 0;
             sq.pos_min = sp.empty() ? 0 : sp.begin()->first;
         }
+
+        // experimental: dropped pools lose their dense rows, a rebuilt pool is re-pooled and rewritten
+        kpool_dense_truncate(s, sq.pools.size());
 
         // Pools start at the first valid token
         size_t j = sq.j_next;
@@ -685,6 +811,41 @@ ggml_tensor * llama_memory_hybrid_idx_context::kpool_access::gather_pooled(ggml_
     return ggml_get_rows(ctx, pooled, idxs);
 }
 
+ggml_tensor * llama_memory_hybrid_idx_context::kpool_access::strided_pooled(int64_t c0, int64_t stride, int64_t n) const {
+    return ggml_view_3d(ctx, pooled, pooled->ne[0], 1, n, pooled->nb[1], stride*pooled->nb[1], c0*pooled->nb[1]);
+}
+
+int64_t llama_memory_hybrid_idx_context::kpool_strided_c0(const llama_ubatch & ubatch) const {
+    // kopt: opt-in here (LLAMA_KPOOL_STRIDED=1), it was on by default on the Strix branch
+    // (LLAMA_KPOOL_NO_STRIDED turned it off there and still does)
+    static const bool off = getenv("LLAMA_KPOOL_NO_STRIDED") != nullptr ||
+            !(getenv("LLAMA_KPOOL_STRIDED") != nullptr && atoi(getenv("LLAMA_KPOOL_STRIDED")) != 0);
+    if (off || mem == nullptr || !kpool_st || ubatch.n_seqs_unq != 1) {
+        return -1;
+    }
+    const auto & lay = mem->kpool_layout_get();
+    const auto * idx = mem->get_mem_idx();
+    const int64_t  kv_size = idx->get_size();
+    const int64_t  n_cells = kv_size*idx->get_n_stream();
+    const uint32_t kpool   = mem->get_kpool();
+    const auto &   sq      = lay.seqs[ubatch.seq_id_unq[0]];
+    if (sq.pools.empty()) {
+        return -1;
+    }
+    const int64_t c0 = (int64_t) sq.strm*kv_size + sq.cells[sq.pools[0] + kpool - 1].second;
+    for (size_t pi = 1; pi < sq.pools.size(); ++pi) {
+        const int64_t rep = (int64_t) sq.strm*kv_size + sq.cells[sq.pools[pi] + kpool - 1].second;
+        if (rep != c0 + (int64_t) pi*kpool) {
+            return -1;
+        }
+    }
+    // padded pools read rows past the real ones (masked to -inf), they must stay inside the storage
+    if (c0 + ((int64_t) get_n_kpool() - 1)*kpool >= n_cells) {
+        return -1;
+    }
+    return c0;
+}
+
 llama_memory_hybrid_idx_context::kpool_access llama_memory_hybrid_idx_context::get_kpool_access(
         ggml_context * ctx, int32_t il, int64_t n_embd) const {
     GGML_ASSERT(mem != nullptr && mem->get_mem_idx() != nullptr);
@@ -807,6 +968,20 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
     const uint32_t n_pool_max = mem->kpool_n_max();
     const uint32_t bound = ubatch.n_tokens/kpool + ubatch.n_seqs_unq;
     st.n_new_g = std::max({st.n_new, 1u, std::min({bound, kpool_pad(st.n_pool_real) - 1, n_pool_max})});
+
+    // experimental: read the dense store when every pool of the one sequence is there or lands now
+    st.dense_row0 = -1;
+    if (mem->kpool_dense_on() && ubatch.n_seqs_unq == 1) {
+        const llama_seq_id s  = ubatch.seq_id_unq[0];
+        const auto &       sq = lay.seqs[s];
+        if (mem->kpool_dense_ready(s, (uint32_t) sq.pools.size(), st.is_new.data() + pool_start[s], st.generation)) {
+            st.dense_row0 = mem->kpool_dense_row(s, 0);
+        }
+    }
+}
+
+int64_t llama_memory_hybrid_idx_context::kpool_dense_row0() const {
+    return kpool_cur().dense_row0;
 }
 
 const llama_memory_hybrid_idx_context::kpool_state & llama_memory_hybrid_idx_context::kpool_cur() const {
@@ -825,7 +1000,7 @@ uint32_t llama_memory_hybrid_idx_context::get_n_kpool_new() const {
 
 void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
         ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
-        const llama_ubatch * ubatch, ggml_tensor * new_pool_pos) const {
+        const llama_ubatch * ubatch, ggml_tensor * new_pool_pos, ggml_tensor * new_pool_dense) const {
     GGML_ASSERT(mem != nullptr && mem->get_mem_idx() != nullptr);
     GGML_ASSERT(ggml_backend_buffer_is_host(pool_cells->buffer));
     GGML_ASSERT(ggml_backend_buffer_is_host(pool_idxs->buffer));
@@ -848,7 +1023,9 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
 
     GGML_ASSERT(n_pool == kpool_pad(st.n_pool_ub));
     GGML_ASSERT(st.is_new.size() == st.n_pool_real);
-    GGML_ASSERT(pool_mask->ne[0] == (int64_t) n_pool && pool_mask->ne[1] == (int64_t) n_tokens);
+    // kopt (LLAMA_KOPT_QSA_LIMIT): an I32 [2, n_tokens] mask input takes each token's visible range instead
+    const bool pool_lim = pool_mask->type == GGML_TYPE_I32;
+    GGML_ASSERT((pool_lim ? pool_mask->ne[0] == 2 : pool_mask->ne[0] == (int64_t) n_pool) && pool_mask->ne[1] == (int64_t) n_tokens);
     GGML_ASSERT(tail_idxs->ne[0] == (int64_t) kpool - 1 && tail_idxs->ne[1] == (int64_t) n_tokens);
     GGML_ASSERT(pool_idxs->ne[0] == (int64_t) kpool && pool_idxs->ne[1] == (int64_t) n_pool);
     GGML_ASSERT(ggml_backend_buffer_is_host(new_pool_idxs->buffer));
@@ -926,6 +1103,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     int32_t * nidx  = (int32_t *) new_pool_idxs->data;
     int64_t * nrep  = (int64_t *) new_pool_rep->data;
     int32_t * npos  = new_pool_pos != nullptr ? (int32_t *) new_pool_pos->data : nullptr;
+    int64_t * ndns  = new_pool_dense != nullptr ? (int64_t *) new_pool_dense->data : nullptr;
 
     if (npos != nullptr) {
         std::fill(npos, npos + 4*n_new_g, 0);
@@ -956,6 +1134,10 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
                     nidx[(size_t) i_new*kpool + k] = (int32_t) gcell(sq, sq.cells[j + k].second);
                 }
                 nrep[i_new] = gcell(sq, rep);
+                if (ndns != nullptr) {
+                    ndns[i_new] = mem->kpool_dense_row(s, (uint32_t) pi);
+                    mem->kpool_dense_mark(s, (uint32_t) pi);
+                }
                 if (npos != nullptr) {
                     // a pooled key is rotated to the M-RoPE position of its first member
                     const uint32_t c = sq.cells[j].second;
@@ -999,6 +1181,9 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
                 nidx[(size_t) i*kpool + k] = (int32_t) pad_cell;
             }
             nrep[i] = pad_cell;
+            if (ndns != nullptr) {
+                ndns[i] = mem->kpool_dense_scratch();
+            }
         }
     }
 
@@ -1013,21 +1198,27 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     // a pool is visible when it belongs to the token's sequence and ends at or before it
     auto fill_mask = [&](auto * data) {
         using T = std::remove_pointer_t<decltype(data)>;
-        const T keep = llama_cast<T>(0.0f);
-        const T drop = llama_cast<T>(-INFINITY);
 
         for (uint32_t i = 0; i < n_tokens; ++i) {
             const llama_seq_id s = ubatch->seq_id[i][0];
             const llama_pos    p = ubatch->pos[i];
 
-            T * row = data + (size_t) i*n_pool;
-            std::fill(row, row + n_pool, drop);
-
             const uint32_t p0 = seq_pool_start[s];
             const uint32_t p1 = p0 + (uint32_t) lay.seqs[s].pools.size();
             const uint32_t nv = by_order ? std::min(p1 - p0, (uint32_t) ((rank[i] + 1)/kpool)) :
                 (uint32_t) (std::upper_bound(pool_end.begin() + p0, pool_end.begin() + p1, p) - (pool_end.begin() + p0));
-            std::fill(row + p0, row + p0 + nv, keep);
+
+            if constexpr (std::is_same_v<T, int32_t>) {
+                // kopt: the row's one kept range, [p0, p0 + nv)
+                data[(size_t) i*2 + 0] = (int32_t) p0;
+                data[(size_t) i*2 + 1] = (int32_t) nv;
+            } else {
+                const T keep = llama_cast<T>(0.0f);
+                const T drop = llama_cast<T>(-INFINITY);
+                T * row = data + (size_t) i*n_pool;
+                std::fill(row, row + n_pool, drop);
+                std::fill(row + p0, row + p0 + nv, keep);
+            }
 
             // Finite visible pools occupy the first min(nv, n_top) ranked slots.
             if (gm != nullptr) {
@@ -1038,7 +1229,9 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
             }
         }
     };
-    if (pool_mask->type == GGML_TYPE_F16) {
+    if (pool_lim) {
+        fill_mask((int32_t *) pool_mask->data);
+    } else if (pool_mask->type == GGML_TYPE_F16) {
         fill_mask((ggml_fp16_t *) pool_mask->data);
     } else {
         fill_mask((float *) pool_mask->data);

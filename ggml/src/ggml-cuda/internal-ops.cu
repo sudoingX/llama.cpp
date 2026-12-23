@@ -2,6 +2,7 @@
 #include "common-launch.cuh"
 #include "internal-ops.cuh"
 #include "top-k-mask.cuh"
+#include "lightning-indexer.cuh"
 
 #include <algorithm>
 #include <chrono>
@@ -1082,6 +1083,89 @@ bool ggml_cuda_internal_async_reads(const ggml_backend_cuda_context & ctx, const
 #endif
 }
 
+// kopt (GGML_CUDA_KOPT_MISS_LATE=1): in each MoE layer, the nodes after the first node that takes the result of a copy
+// (the view of the miss pass ids, then the miss pass) that need neither it nor any node after it, which is the shared expert,
+// move to just before it, so that they run while the copies are in flight instead of after the miss pass.
+// The window ends at the next cache op or at the first node that writes into another tensor (a KV or state cache), so no node
+// moves past a write it might read; the new order is a topological order of the same nodes, the results are the same.
+void ggml_cuda_internal_cache_reorder(ggml_cgraph * cgraph) {
+#ifdef GGML_CUDA_INTERNAL_CACHE_OPS
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_CUDA_KOPT_MISS_LATE");
+        return env != nullptr && atoi(env) != 0;
+    }();
+    if (!enabled) {
+        return;
+    }
+
+    const auto is_cache_op = [](const ggml_tensor * node) {
+        const char * id = ggml_internal_op_id(node);
+        return id != nullptr && strncmp(id, "ggml_internal_cache_", 20) == 0;
+    };
+    // true if node reads one of the tensors in set, also through views
+    const auto reads_any = [](const ggml_tensor * node, const std::vector<const ggml_tensor *> & set) {
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            for (const ggml_tensor * src = node->src[s]; src != nullptr; src = ggml_cuda_is_view_or_noop(src) ? src->src[0] : nullptr) {
+                if (std::find(set.begin(), set.end(), src) != set.end()) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+
+    std::vector<const ggml_tensor *> fills;   // the copies of the current layer
+    std::vector<const ggml_tensor *> stay;    // the window nodes that stay after the miss pass
+    std::vector<ggml_tensor *>       moved;
+    std::vector<ggml_tensor *>       kept;
+
+    const int n = cgraph->n_nodes;
+    for (int i = 0; i < n; ++i) {
+        ggml_tensor * node = cgraph->nodes[i];
+        if (cache_is_fill(node)) {
+            fills.push_back(node);
+            continue;
+        }
+        if (fills.empty() || !reads_any(node, fills)) {
+            continue;
+        }
+
+        // node i is the first that takes a copy of this layer
+        stay.assign(1, node);
+        kept.assign(1, node);
+        moved.clear();
+        int j = i + 1;
+        for (; j < n && j - i < 256; ++j) {
+            ggml_tensor * nj = cgraph->nodes[j];
+            const bool writes_other = nj->view_src != nullptr && !ggml_cuda_is_view_or_noop(nj);
+            if (is_cache_op(nj) || writes_other) {
+                break;
+            }
+            if (reads_any(nj, stay) || reads_any(nj, fills)) {
+                stay.push_back(nj);
+                kept.push_back(nj);
+            } else {
+                moved.push_back(nj);
+            }
+        }
+        if (!moved.empty()) {
+            int k = i;
+            for (ggml_tensor * t : moved) {
+                cgraph->nodes[k++] = t;
+            }
+            for (ggml_tensor * t : kept) {
+                cgraph->nodes[k++] = t;
+            }
+            GGML_ASSERT(k == j);
+        }
+        fills.clear();
+        i = j - 1;
+    }
+#else
+    GGML_UNUSED(cgraph);
+#endif
+}
+
 // see ggml_compute_forward_top_k_rows: top_k, score, blocks, extra -> cell lists (I32) or their masks (F16, F32)
 static bool ggml_cuda_internal_top_k_rows_supported(const ggml_tensor * op) {
     return op->src[0] != nullptr && op->src[0]->type == GGML_TYPE_I32 &&
@@ -1097,6 +1181,8 @@ struct ggml_cuda_internal_op {
 static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
     { "ggml_internal_saxpy",        ggml_cuda_internal_saxpy_supported,        ggml_cuda_internal_saxpy        },
     { "ggml_internal_top_k_rows",   ggml_cuda_internal_top_k_rows_supported,   ggml_cuda_op_top_k_rows         },
+    // kopt: the lightning indexer with a visible range of keys per token instead of the F16 mask
+    { "ggml_internal_lightning_indexer_lim", ggml_cuda_lightning_indexer_lim_supported, ggml_cuda_lightning_indexer },
 #ifdef GGML_CUDA_INTERNAL_CACHE_OPS
     { "ggml_internal_cache_assign", ggml_cuda_internal_cache_assign_supported, ggml_cuda_internal_cache_assign },
     { "ggml_internal_cache_book",   ggml_cuda_internal_cache_book_supported,   ggml_cuda_internal_cache_book   },

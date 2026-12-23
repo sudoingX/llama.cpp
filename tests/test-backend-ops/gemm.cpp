@@ -949,6 +949,97 @@ static const ggml_type other_types[] = {
 #pragma optimize("", off)
 #endif
 
+// MUL_MAT_ID where the tokens share experts, as the consecutive tokens of a speculative verify batch do:
+// each token picks n_used distinct experts from one pool of `pool` random experts (kopt, expert dedup)
+// skip masks some slots with -1, as the hit and miss passes of the MoE cache do
+struct test_mul_mat_id_pool : public test_mul_mat_id {
+    const int pool;
+
+    test_mul_mat_id_pool(ggml_type type_a, ggml_type type_b, int n_mats, int n_used, bool b,
+            int64_t m, int64_t n, int64_t k, int pool, bool skip = false)
+        : test_mul_mat_id(type_a, type_b, n_mats, n_used, b, m, n, k, 0, false, skip), pool(pool) {
+        GGML_ASSERT(pool >= n_used && pool <= n_mats);
+    }
+
+    std::string vars() override { return test_mul_mat_id::vars() + ",pool=" + std::to_string(pool); }
+
+    void init_pool_ids(ggml_context * ctx) {
+        std::random_device rd;
+        std::default_random_engine rng(rd());
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type != GGML_TYPE_I32 || ggml_is_view_op(t->op)) {
+                continue;
+            }
+            std::vector<int32_t> all(n_mats);
+            for (int i = 0; i < n_mats; i++) {
+                all[i] = i;
+            }
+            std::shuffle(all.begin(), all.end(), rng);
+            for (int64_t r = 0; r < ggml_nrows(t); r++) {
+                // the first `pool` experts of all are the pool, each row takes n_used of them first
+                std::shuffle(all.begin(), all.begin() + pool, rng);
+                std::vector<int32_t> data(all.begin(), all.begin() + t->ne[0]);
+                if (skip) {
+                    mask_skipped_ids(data, r);
+                }
+                ggml_backend_tensor_set(t, data.data(), r * t->nb[1], t->ne[0] * sizeof(int32_t));
+            }
+        }
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_mul_mat_id::initialize_tensors(ctx);
+        init_pool_ids(ctx);
+    }
+
+    void reinit_perf_iter(ggml_context * ctx) override {
+        init_pool_ids(ctx);
+    }
+};
+
+// kopt: the pool ids of a verify batch where a share of the slots is skipped (-1), as in the two passes of the MoE cache:
+// skip_pct 7 is like the hit pass (the misses are skipped), 93 like the miss pass (the hits are skipped)
+struct test_mul_mat_id_pool_skip : public test_mul_mat_id_pool {
+    const int skip_pct;
+
+    test_mul_mat_id_pool_skip(ggml_type type_a, ggml_type type_b, int n_mats, int n_used, bool b,
+            int64_t m, int64_t n, int64_t k, int pool, int skip_pct)
+        : test_mul_mat_id_pool(type_a, type_b, n_mats, n_used, b, m, n, k, pool, false), skip_pct(skip_pct) {}
+
+    std::string vars() override { return test_mul_mat_id_pool::vars() + ",skip_pct=" + std::to_string(skip_pct); }
+
+    void init_skip_ids(ggml_context * ctx) {
+        init_pool_ids(ctx);
+        std::random_device rd;
+        std::default_random_engine rng(rd());
+        std::uniform_int_distribution<int> pct(0, 99);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type != GGML_TYPE_I32 || ggml_is_view_op(t->op)) {
+                continue;
+            }
+            for (int64_t r = 0; r < ggml_nrows(t); r++) {
+                std::vector<int32_t> data(t->ne[0]);
+                ggml_backend_tensor_get(t, data.data(), r * t->nb[1], t->ne[0] * sizeof(int32_t));
+                for (auto & id : data) {
+                    if (pct(rng) < skip_pct) {
+                        id = -1;
+                    }
+                }
+                ggml_backend_tensor_set(t, data.data(), r * t->nb[1], t->ne[0] * sizeof(int32_t));
+            }
+        }
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_mul_mat_id::initialize_tensors(ctx);
+        init_skip_ids(ctx);
+    }
+
+    void reinit_perf_iter(ggml_context * ctx) override {
+        init_skip_ids(ctx);
+    }
+};
+
 void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     // tiny inner dimension, e.g. NemoChonk hyper-connection read [3,1], mix [3,3], write [1,3]
     for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16}) {
@@ -2029,6 +2120,51 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         test_cases.emplace_back(new test_out_prod(GGML_TYPE_F32, GGML_TYPE_F32,
                                                   256, 16, 16, {1, 1}, {nr2, 1}));
     }
+
+    // kopt: small-K MUL_MAT shapes of Qwen4 (hc up projections, shared expert down, MTP layer), weights context
+    for (int64_t n = 1; n <= 8; ++n) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 8192, n, 256, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2048, n, 512, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 8192, n, 256, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q5_K, GGML_TYPE_F32, 8192, n, 256, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q5_K, GGML_TYPE_F32, 2048, n, 512, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 1000, n, 512, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true));
+    }
+    // kopt: the expert shapes of Qwen4-35B-A3B (gate/up 2048 -> 512 with a broadcast input, down 512 -> 2048),
+    // 1 to 8 tokens that share experts, skipped slots (the passes of the MoE cache) and repeated ids within a token
+    for (ggml_type ta : {GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q8_0}) {
+        for (int n : {1, 2, 3, 4, 5, 6, 7, 8}) {
+            for (bool skip : {false, true}) {
+                test_cases.emplace_back(new test_mul_mat_id_pool(ta, GGML_TYPE_F32, 64, 8, true,  512, n, 2048, 12, skip));
+                test_cases.emplace_back(new test_mul_mat_id_pool(ta, GGML_TYPE_F32, 64, 8, false, 2048, n, 512, 12, skip));
+            }
+            test_cases.emplace_back(new test_mul_mat_id_dup(ta, GGML_TYPE_F32, 28, 10, false, 256, n, 512));
+            test_cases.emplace_back(new test_mul_mat_id_dup(ta, GGML_TYPE_F32, 28, 10, true, 256, n, 512));
+        }
+    }
+
+    // kopt: few-row MMQ Q8_0 with 1 unit per ring stage (GGML_CUDA_KOPT_R2MM_FEW1): the model's dense Q8_0 shapes and
+    // odd rows at 2 to 8 columns, weights and activations as src0, and a broadcast over 2 channels
+    for (int n : {2, 3, 4, 5, 6, 7, 8}) {
+        for (const auto & [m, k] : std::vector<std::pair<int64_t, int64_t>>{{2048, 4096}, {260, 8192}, {512, 2048}, {64, 2048}, {1000, 2048}, {8192, 2048}}) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true));
+        }
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 300, n, 4096, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 256, n, 2048, {2, 1}, {1, 1}));
+    }
+
+    // kopt: the hit pass (7% of the slots skipped) and the miss pass (93% skipped) of the MoE cache at 2 to 8 tokens,
+    // rows that are not a multiple of the rows per warp (the stock kernels run there)
+    for (ggml_type ta : {GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q8_0, GGML_TYPE_Q6_K, GGML_TYPE_Q4_0}) {
+        for (int n : {2, 3, 4, 5, 6, 7, 8}) {
+            for (int skip_pct : {0, 7, 50, 93, 100}) {
+                test_cases.emplace_back(new test_mul_mat_id_pool_skip(ta, GGML_TYPE_F32, 64, 8, true,  512, n, 2048, 12, skip_pct));
+                test_cases.emplace_back(new test_mul_mat_id_pool_skip(ta, GGML_TYPE_F32, 64, 8, false, 2048, n, 512, 12, skip_pct));
+            }
+            test_cases.emplace_back(new test_mul_mat_id_pool_skip(ta, GGML_TYPE_F32, 32, 4, false, 258, n, 512, 6, 30));
+            test_cases.emplace_back(new test_mul_mat_id_pool_skip(ta, GGML_TYPE_F32, 32, 4, true,  516, n, 1024, 6, 30));
+        }
+    }
 }
 #ifdef _MSC_VER
 #pragma optimize("", on)
@@ -2133,6 +2269,52 @@ void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
             for (ggml_type type_b : {GGML_TYPE_F32}) {
                 test_cases.emplace_back(new test_mul_mat_id(type_a, type_b, 32, 4, false, 2880, bs, 2880));
             }
+        }
+    }
+
+    // kopt: small-K MUL_MAT shapes of Qwen4 (hc up projections, shared expert down)
+    for (int64_t n : {1, 2, 4, 6}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 8192, n, 256, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2048, n, 512, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q5_K, GGML_TYPE_F32, 8192, n, 256, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true));
+    }
+    // kopt: Qwen4-35B-A3B experts, 256 experts, 8 used: gate/up 2048 -> 512 IQ4_XS (broadcast input),
+    // down 512 -> 2048 Q4_K, MTP layer Q5_K; pool = the distinct experts of the batch, ~0.55 of the pairs as in a verify
+    for (int n : {1, 2, 3, 4, 5, 6, 7, 8}) {
+        const int pool = std::max(8, (int) std::lround(0.55 * 8 * n));
+        for (ggml_type ta : {GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K}) {
+            test_cases.emplace_back(new test_mul_mat_id(ta, GGML_TYPE_F32, 256, 8, true,  512, n, 2048));
+            test_cases.emplace_back(new test_mul_mat_id(ta, GGML_TYPE_F32, 256, 8, false, 2048, n, 512));
+            if (n > 1) {
+                test_cases.emplace_back(new test_mul_mat_id_pool(ta, GGML_TYPE_F32, 256, 8, true,  512, n, 2048, pool));
+                test_cases.emplace_back(new test_mul_mat_id_pool(ta, GGML_TYPE_F32, 256, 8, false, 2048, n, 512, pool));
+            }
+        }
+    }
+    // kopt: the Qwen4-35B-A3B dense matmuls (weights buffer) at the draft width 1 and the verify width 5 (MTP n-max 4)
+    for (int n : {1, 5}) {
+        const std::vector<std::tuple<ggml_type, int64_t, int64_t>> r2mm_shapes = {
+            {GGML_TYPE_Q5_K, 12288, 2048},  // GDN attn_qkv_gate
+            {GGML_TYPE_Q8_0,  2048, 4096},  // ssm_out, attn_output
+            {GGML_TYPE_Q8_0,  8192, 2048},  // attn_q
+            {GGML_TYPE_Q8_0,   512, 2048},  // attn_k, attn_v, shared expert gate and up
+            {GGML_TYPE_Q8_0,  2048,  512},  // shared expert down
+            {GGML_TYPE_Q8_0,   260, 8192},  // hc down_inject
+            {GGML_TYPE_Q8_0,    64, 2048},  // ssm_beta_alpha
+            {GGML_TYPE_Q6_K, 248320, 2048}, // output head
+            {GGML_TYPE_Q6_K, 32768, 2048},  // draft head, 32K vocab
+            {GGML_TYPE_Q5_K,  2048, 4096},  // MTP eh_proj
+            {GGML_TYPE_Q5_K,  8192, 2048},  // MTP attn_q
+        };
+        for (const auto & [ta, m, k] : r2mm_shapes) {
+            test_cases.emplace_back(new test_mul_mat(ta, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true));
+        }
+    }
+    // kopt: the hit pass (7% skipped) and the miss pass (93% skipped) of the experts at the verify width, 22 distinct experts
+    for (int skip_pct : {0, 7, 93}) {
+        for (ggml_type ta : {GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_K}) {
+            test_cases.emplace_back(new test_mul_mat_id_pool_skip(ta, GGML_TYPE_F32, 256, 8, true,  512, 5, 2048, 22, skip_pct));
+            test_cases.emplace_back(new test_mul_mat_id_pool_skip(ta, GGML_TYPE_F32, 256, 8, false, 2048, 5, 512, 22, skip_pct));
         }
     }
 }

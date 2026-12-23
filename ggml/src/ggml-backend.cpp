@@ -1283,6 +1283,10 @@ struct ggml_backend_sched {
     int n_prefetched;
     int prefetch_split;     // the split that reads the prefetched inputs
     int prefetch_backend_id; // the backend that copies them
+
+    // GGML_SCHED_KOPT_LATE_SYNC: the async host input copies of the last split are waited on after its graph is queued
+    ggml_backend_event_t kopt_in_events[GGML_SCHED_MAX_BACKENDS]; // created on first use, NULL if the backend has no events
+    bool                 kopt_in_tried [GGML_SCHED_MAX_BACKENDS];
 };
 
 #define hash_id(tensor) ggml_hash_find_or_insert(&sched->hash_set, tensor)
@@ -2404,8 +2408,24 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             }
         }
         // the host data of async copies can be overwritten by later splits or by the user after this function returns
+        // GGML_SCHED_KOPT_LATE_SYNC=1: in the last split nothing writes the host inputs before the graph is queued, so
+        // an event after the copies is waited on after the graph launch: the GPU runs the copies and the graph back to back
+        // (a graph queued behind work of another stream starts when that work ends, not after a host round trip)
+        ggml_backend_event_t kopt_late = NULL;
         if (host_read_pending) {
-            ggml_backend_synchronize(split_backend);
+            static const bool kopt_late_sync = getenv("GGML_SCHED_KOPT_LATE_SYNC") != NULL && atoi(getenv("GGML_SCHED_KOPT_LATE_SYNC")) != 0;
+            if (kopt_late_sync && split_id == sched->n_splits - 1 && !sched->callback_eval) {
+                if (!sched->kopt_in_tried[split_backend_id]) {
+                    sched->kopt_in_tried[split_backend_id]  = true;
+                    sched->kopt_in_events[split_backend_id] = ggml_backend_event_new(split_backend->device);
+                }
+                kopt_late = sched->kopt_in_events[split_backend_id];
+            }
+            if (kopt_late != NULL) {
+                ggml_backend_event_record(kopt_late, split_backend);
+            } else {
+                ggml_backend_synchronize(split_backend);
+            }
         }
         // after the copies above, which may read host memory reused by the copies of the next split
         // before the weights, whose copy callback may queue large uploads
@@ -2419,6 +2439,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
 
         if (!sched->callback_eval) {
             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
+            if (kopt_late != NULL) {
+                ggml_backend_event_synchronize(kopt_late);
+            }
             if (ec != GGML_STATUS_SUCCESS) {
                 return ec;
             }
@@ -2603,6 +2626,7 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
             ggml_backend_event_free(sched->events[b][c]);
         }
         ggml_backend_event_free(sched->prefetch_events[b]);
+        ggml_backend_event_free(sched->kopt_in_events[b]);
     }
     ggml_gallocr_free(sched->galloc);
     ggml_free(sched->ctx);

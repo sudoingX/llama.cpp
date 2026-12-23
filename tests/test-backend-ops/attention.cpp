@@ -1263,6 +1263,119 @@ bool run_fa_vec_slice(ggml_backend_t backend, ggml_backend_t backend_cpu, const 
 #pragma optimize("", off)
 #endif
 
+// kopt: the QSA indexer reading the pooled keys in place: the keys are a strided view of the index cache (every
+// kstride-th row from row k0, the LLAMA_KPOOL_STRIDED view) in the cache type; with lim the mask is each token's
+// visible key range, I32 [2, nb, 1, nm] (first key, count), through the internal op "ggml_internal_lightning_indexer_lim"
+struct test_lightning_indexer_kopt : public test_case {
+    const int64_t   nh;
+    const int64_t   kv;
+    const int64_t   nb;
+    const int64_t   ns;
+    const int64_t   nm;
+    const ggml_type type_K;
+    const int64_t   kstride;
+    const int64_t   k0;
+    const bool      lim;
+
+    std::string vars() override {
+        return VARS_TO_STR9(nh, kv, nb, ns, nm, type_K, kstride, k0, lim);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return lim ? "LIGHTNING_INDEXER_LIM" : "LIGHTNING_INDEXER";
+    }
+
+    // the lim variant ends in a custom op, both variants test the QSA indexer
+    test_group group(ggml_tensor *) override { return TEST_GROUP_ATTENTION; }
+
+    double max_nmse_err() override {
+        return 1e-6;
+    }
+
+    // the -inf entries are checked to match by position and sign, the error is over the finite ones
+    double err(const float * a, const float * b, size_t n) override {
+        double mse_a_b = 0.0;
+        double mse_a_0 = 0.0;
+        for (size_t i = 0; i < n; i++) {
+            if (!std::isfinite(a[i]) || !std::isfinite(b[i])) {
+                continue;
+            }
+            mse_a_b += (double) (a[i] - b[i]) * (a[i] - b[i]);
+            mse_a_0 += (double) a[i] * a[i];
+        }
+        return mse_a_0 > 0.0 ? mse_a_b / mse_a_0 : mse_a_b;
+    }
+
+    uint64_t op_flops(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return ((2 * 128 + 2) * nh + 1) * kv * nb * ns;
+    }
+
+    test_lightning_indexer_kopt(int64_t nh = 4, int64_t kv = 4096, int64_t nb = 5, int64_t ns = 1, int64_t nm = 1,
+            ggml_type type_K = GGML_TYPE_Q8_0, int64_t kstride = 1, int64_t k0 = 0, bool lim = false)
+        : nh(nh), kv(kv), nb(nb), ns(ns), nm(nm), type_K(type_K), kstride(kstride), k0(k0), lim(lim) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t hsk = 128;
+
+        ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hsk, nh, nb, ns);
+        ggml_set_param(q);
+        ggml_set_name(q, "q");
+
+        ggml_tensor * k = ggml_new_tensor_4d(ctx, type_K, hsk, 1, kv*kstride + k0, ns);
+        ggml_set_param(k);
+        ggml_set_name(k, "k_base");
+        k = ggml_view_4d(ctx, k, hsk, 1, kv, ns, k->nb[1], kstride*k->nb[2], k->nb[3], k0*k->nb[2]);
+        ggml_set_name(k, "k");
+
+        ggml_tensor * w = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, nh, nb, 1, ns);
+        ggml_set_param(w);
+        ggml_set_name(w, "w");
+
+        ggml_tensor * out;
+        if (lim) {
+            ggml_tensor * l = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, 2, nb, 1, nm);
+            ggml_set_name(l, "lim");
+            ggml_tensor * args[] = { q, k, w, l };
+            out = ggml_custom_4d(ctx, GGML_TYPE_F32, kv, nb, 1, ns, args, 4, nullptr, GGML_N_TASKS_MAX,
+                    const_cast<char *>("ggml_internal_lightning_indexer_lim"));
+        } else {
+            ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, nb, 1, nm);
+            ggml_set_name(m, "m");
+            out = ggml_lightning_indexer(ctx, q, k, w, m);
+        }
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 rng(1234);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "lim") == 0) {
+                // the QSA ranges: a stream starts at a pool p0 and token i sees its first nv pools; the first token
+                // sees none, one stream starts past 0, and the last token of each stream sees them all
+                std::vector<int32_t> data(2*nb*nm);
+                for (int64_t s = 0; s < nm; ++s) {
+                    const int64_t p0 = s == 0 ? 0 : (int64_t) (rng() % (uint32_t) std::max<int64_t>(kv/4, 1));
+                    for (int64_t i = 0; i < nb; ++i) {
+                        const int64_t room = kv - p0;
+                        int64_t nv = i == nb - 1 ? room : i == 0 ? 0 : (int64_t) (rng() % (uint32_t) (room + 1));
+                        data[2*(s*nb + i) + 0] = (int32_t) p0;
+                        data[2*(s*nb + i) + 1] = (int32_t) nv;
+                    }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
+            } else if (strcmp(t->name, "m") == 0) {
+                init_tensor_kq_mask(t);
+            } else if (t->view_src == nullptr) {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cases) {
     std::default_random_engine rng(0);
 
@@ -1319,6 +1432,20 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         test_cases.emplace_back(new test_top_k_rows(type, 32768, 4, 8192, 512, 3, true, 64, 1, 232, false, 8));
         test_cases.emplace_back(new test_top_k_rows(type, 32768, 4, 8192, 512, 3, true, 16, 1, 232, true, 8));
         test_cases.emplace_back(new test_top_k_rows(type, 32768, 4, 8192, 512, 3, true, 21, 1, 232, true, 8));
+        // kopt: QSA decode lists at depth, one list per token row (5 verify rows or 1), 2,112 / 7,744 pools
+        for (int64_t n_pick : { 2112, 7744 }) {
+            test_cases.emplace_back(new test_top_k_rows(type, 32768, 4, n_pick, 512, 3, true, 5, 1, 253, true));
+            test_cases.emplace_back(new test_top_k_rows(type, 32768, 4, n_pick, 512, 3, true, 5, 1, 253));
+            test_cases.emplace_back(new test_top_k_rows(type, 32768, 4, n_pick, 512, 3, true, 1, 1, 253, true));
+            test_cases.emplace_back(new test_top_k_rows(type, 32768, 4, n_pick, 512, 3, false, 6, 1, 253));
+        }
+        // kopt: QSA prefill lists at 131K-1M (8 tokens per list, 256 and 64 rows = 32 and 8 groups, a partial
+        // group), GGML_CUDA_KOPT_TOPK_CHUNK_MIB runs the groups in chunks
+        for (int64_t n_pick : { 32768, 65536, 262144 }) {
+            test_cases.emplace_back(new test_top_k_rows(type, 4*n_pick + 4, 4, n_pick, 512, 3, true, 256, 1, 232, true, 8));
+            test_cases.emplace_back(new test_top_k_rows(type, 4*n_pick + 4, 4, n_pick, 512, 3, true, 61, 1, 232, false, 8));
+        }
+        test_cases.emplace_back(new test_top_k_rows(type, 4*262144 + 4, 4, 262144, 512, 3, true, 6, 1, 253, true));
     }
 
 #if 0
@@ -2159,6 +2286,50 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         test_cases.emplace_back(new test_lightning_indexer(128, 4, 65, 33, 2, 1, type_K, 16));
     }
     test_cases.emplace_back(new test_lightning_indexer(128, 4, 65, 33, 2, 1, GGML_TYPE_F32, 1));
+
+    // kopt (GGML_CUDA_KOPT_FA_ROWS_DEQ): qwen4exp QSA prompt lists (8 tokens, 18,432 rows) over long q4_0/q8_0 caches,
+    // the MMA kernel reads them in place with the switch on; =2 runs both paths and logs the differing output words
+    for (ggml_type type_KV : {GGML_TYPE_Q4_0, GGML_TYPE_Q8_0}) {
+        for (int64_t n_cells : {65536, 262144}) {
+            test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, n_cells, 18432, 8, 4, type_KV));
+        }
+        test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 262144, 18432, 8, 32, type_KV));       // a 256-token ubatch
+        test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 65536, 18432, 5, 4, type_KV));         // 5 queries per list
+        test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 65536, 18432, 8, 4, type_KV, true));   // an empty list
+        test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 65536, 4608, 8, 4, type_KV, false, false, true)); // widening
+    }
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 1048576, 18432, 8, 4, GGML_TYPE_Q4_0)); // 1M cells
+    // kopt: the QSA decode indexer at depth (4 heads, 1..7 tokens, 2,112 / 7,744 pooled keys), f32 gathered keys
+    // and f16 keys, also as the f16 cache row view (raw key | pooled key)
+    for (int kv : { 2112, 7744 }) {
+        for (int bs : { 1, 2, 3, 4, 5, 6, 7 }) {
+            test_cases.emplace_back(new test_lightning_indexer(128, 4, kv, bs, 1, 1, GGML_TYPE_F32));
+            test_cases.emplace_back(new test_lightning_indexer(128, 4, kv, bs, 1, 1, GGML_TYPE_F16));
+        }
+        test_cases.emplace_back(new test_lightning_indexer(128, 4, kv, 5, 1, 1, GGML_TYPE_F16, 128));
+        test_cases.emplace_back(new test_lightning_indexer(128, 4, kv, 5, 2, 1, GGML_TYPE_F32));
+        test_cases.emplace_back(new test_lightning_indexer(128, 4, kv, 5, 2, 2, GGML_TYPE_F16));
+    }
+
+    // kopt: the QSA indexer reading the pooled keys in place (q8_0 / q4_0 / f16 cache rows, every 4th row
+    // from row 3 as LLAMA_KPOOL_STRIDED views them) at 32K-262K pooled keys = 131K-1M context, the decode / verify
+    // path (1-7 tokens, GGML_CUDA_KOPT_LI_DEC) and the prompt path (8+ tokens), with the F16 mask and with the
+    // visible-range op (LLAMA_KOPT_QSA_LIMIT)
+    for (ggml_type type_K : { GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_F16 }) {
+        for (bool lim : { false, true }) {
+            for (int64_t bs : { 1, 5, 7 }) {
+                test_cases.emplace_back(new test_lightning_indexer_kopt(4, 32768, bs, 1, 1, type_K, 4, 3, lim));
+            }
+            test_cases.emplace_back(new test_lightning_indexer_kopt(4, 262144, 5, 1, 1, type_K, 4, 3, lim));
+            test_cases.emplace_back(new test_lightning_indexer_kopt(4, 4099, 5, 2, 2, type_K, 1, 0, lim));
+            test_cases.emplace_back(new test_lightning_indexer_kopt(4, 4099, 5, 2, 1, type_K, 4, 1, lim));
+            test_cases.emplace_back(new test_lightning_indexer_kopt(4, 32768, 64, 1, 1, type_K, 4, 3, lim));
+            test_cases.emplace_back(new test_lightning_indexer_kopt(4, 4099, 33, 2, 2, type_K, 4, 3, lim));
+        }
+    }
+    test_cases.emplace_back(new test_lightning_indexer_kopt(4, 131072, 5, 1, 1, GGML_TYPE_F32, 1, 0, true));
+    test_cases.emplace_back(new test_lightning_indexer_kopt(4, 131072, 256, 1, 1, GGML_TYPE_Q8_0, 4, 3, true));
+    test_cases.emplace_back(new test_lightning_indexer_kopt(4, 131072, 256, 1, 1, GGML_TYPE_Q8_0, 4, 3, false));
 }
 #ifdef _MSC_VER
 #pragma optimize("", on)
@@ -2420,6 +2591,36 @@ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         }
         for (int64_t n_kv : { 33024, 131328 }) {
             test_cases.emplace_back(new test_top_k_rows(type, n_kv, 4, n_kv/4, 512, 3, true, 512, 1, 2024, true, 8));
+        }
+    }
+
+    // kopt (GGML_CUDA_KOPT_FA_ROWS_DEQ): a 256-token ubatch of prompt lists over long quantized caches, where the
+    // stock path converts the whole cache to f16 first (262,144 cells: 512 MiB, 1M cells: 2 GiB per layer)
+    for (ggml_type type_KV : {GGML_TYPE_Q4_0, GGML_TYPE_Q8_0}) {
+        test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 262144, 18432, 8, 32, type_KV));
+    }
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 1048576, 18432, 8, 32, GGML_TYPE_Q4_0));
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 1048576, 18432, 8, 128, GGML_TYPE_Q4_0)); // ub 1,024
+    // kopt perf: the QSA decode ops at depth, per layer of a 5-token verify (and a 1-token step)
+    for (int kv : { 2112, 7744 }) {
+        test_cases.emplace_back(new test_lightning_indexer(128, 4, kv, 5, 1, 1, GGML_TYPE_F32));
+        test_cases.emplace_back(new test_lightning_indexer(128, 4, kv, 5, 1, 1, GGML_TYPE_F16));
+        test_cases.emplace_back(new test_lightning_indexer(128, 4, kv, 1, 1, 1, GGML_TYPE_F32));
+        test_cases.emplace_back(new test_top_k_rows(GGML_TYPE_I32, 32768, 4, kv, 512, 3, true, 5, 1, 253, true));
+        test_cases.emplace_back(new test_top_k_rows(GGML_TYPE_F16, 32768, 4, kv, 512, 3, true, 5, 1, 253, true));
+    }
+    for (int64_t n_pick : { 65536, 262144 }) {
+        test_cases.emplace_back(new test_top_k_rows(GGML_TYPE_I32, 4*n_pick + 4, 4, n_pick, 512, 3, true, 256, 1, 232, true, 8));
+        test_cases.emplace_back(new test_top_k_rows(GGML_TYPE_F16, 4*n_pick + 4, 4, n_pick, 512, 3, true, 256, 1, 232, true, 8));
+    }
+    // kopt perf: the QSA indexer over the pooled keys in place at 262K / 1M context (65,536 / 262,144 pools)
+    // for a 5-token verify and a 256-token prompt block, F32 gathered keys (today) vs the q8_0 / f16 cache view
+    for (int64_t kv : { 65536, 262144 }) {
+        for (int64_t bs : { 5, 256 }) {
+            test_cases.emplace_back(new test_lightning_indexer_kopt(4, kv, bs, 1, 1, GGML_TYPE_F32, 1, 0, false));
+            test_cases.emplace_back(new test_lightning_indexer_kopt(4, kv, bs, 1, 1, GGML_TYPE_Q8_0, 4, 3, false));
+            test_cases.emplace_back(new test_lightning_indexer_kopt(4, kv, bs, 1, 1, GGML_TYPE_Q8_0, 4, 3, true));
+            test_cases.emplace_back(new test_lightning_indexer_kopt(4, kv, bs, 1, 1, GGML_TYPE_F16, 4, 3, true));
         }
     }
 }

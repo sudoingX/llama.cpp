@@ -8,6 +8,7 @@
 #include "ggml-cuda/norm.cuh"
 
 #include <cstdint>
+#include <cstdlib>
 
 constexpr int gdn_cols_per_warp = 4;
 
@@ -47,8 +48,10 @@ static __device__ __forceinline__ float gdn_rms_norm_scale(const T * row, const 
 
 // T: type of q, k and v
 // prologue: q and k are the raw rows, beta the logits and g the alpha of the gate (see ggml_cuda_gated_delta_net_prologue)
-template <typename T, int S_v, bool KDA, bool keep_rs_t, bool replay = false, int cols_per_warp = gdn_cols_per_warp, bool prologue = false>
-__global__ void __launch_bounds__((ggml_cuda_get_physical_warp_size() < S_v ? ggml_cuda_get_physical_warp_size() : S_v) * 4, 2)
+// min_blocks: the min CTAs per SM of __launch_bounds__ (kopt GGML_CUDA_KOPT_GDN_LB, see launch_gated_delta_net)
+template <typename T, int S_v, bool KDA, bool keep_rs_t, bool replay = false, int cols_per_warp = gdn_cols_per_warp, bool prologue = false,
+          int min_blocks = 2>
+__global__ void __launch_bounds__((ggml_cuda_get_physical_warp_size() < S_v ? ggml_cuda_get_physical_warp_size() : S_v) * 4, min_blocks)
 gated_delta_net_cuda(const T *     q,
                                      const T *     k,
                                      const T *     v,
@@ -353,6 +356,27 @@ static void launch_gated_delta_net(
     if constexpr (!KDA && !keep_rs_t) {
         if (prologue) {
             GGML_ASSERT(S_v == 128);
+            // kopt: GGML_CUDA_KOPT_GDN_LB=5 (or 10) caps the registers of the fused (prologue) kernel for 5 (10) CTAs of
+            // 4 warps per SM (stock: ~108 registers, 4 CTAs), so 32 heads x 8 CTAs run in 2 waves (1 wave, with spills) instead
+            // of 3 on a 28-SM card; same instructions and arithmetic, only the register allocation changes
+            static const int kopt_lb = [] {
+                const char * e = getenv("GGML_CUDA_KOPT_GDN_LB");
+                return e != nullptr ? atoi(e) : 0;
+            }();
+            if (kopt_lb == 5 && num_warps == 4) {
+                ggml_cuda_kernel_launch(gated_delta_net_cuda<T, 128, false, false, replay, gdn_cols_per_warp, true, 5>, launch_params,
+                    q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
+                    n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+                    sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
+                return;
+            }
+            if (kopt_lb == 10 && num_warps == 4) {
+                ggml_cuda_kernel_launch(gated_delta_net_cuda<T, 128, false, false, replay, gdn_cols_per_warp, true, 10>, launch_params,
+                    q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
+                    n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+                    sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
+                return;
+            }
             ggml_cuda_kernel_launch(gated_delta_net_cuda<T, 128, false, false, replay, gdn_cols_per_warp, true>, launch_params,
                 q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
                 n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,

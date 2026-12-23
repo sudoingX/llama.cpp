@@ -553,6 +553,62 @@ static __device__ __forceinline__ float flash_attn_ext_f16_add_bias(
     }
 }
 
+// kopt: the staged K/V rows (GGML_CUDA_KOPT_FA_ROWS_DEQ) sit behind the mask tile and, with the indexed bias, behind its bins
+template<int ncols1, int nbatch_fa, bool bias_indexed>
+static __device__ __forceinline__ char * flash_attn_kopt_staging(half * const tile_mask) {
+    return (char *) (tile_mask + ncols1*(nbatch_fa + 8)) + (bias_indexed ? ncols1*(nbatch_fa + 4)*sizeof(int) : 0);
+}
+
+// kopt (GGML_CUDA_KOPT_FA_ROWS_DEQ): with q4_0/q8_0 K/V the multi-stage pipeline copies the raw rows of a block
+// (one head: D/32 blocks per row) asynchronously into a staging area behind the mask tile, and converts them into the K/V tile
+// right before the tile is used. The f16 loaders only copy, so the conversion moves from the f16 copy (to_fp16 / to_fp16_rows)
+// into the kernel: the tiles get the same half values (d*q rounded once) in the same swizzled layout, the launch is the same.
+template <typename T_KV, int D>
+static constexpr __host__ __device__ int flash_attn_kopt_staged_row_bytes() {
+    return std::is_same_v<T_KV, half2> ? 0 : (D/32) * (int) sizeof(T_KV);
+}
+
+template <int warp_size, int nwarps, int I, int row_bytes, bool KV_indirection, typename T_KV>
+static __device__ __forceinline__ void flash_attn_kopt_load_raw_rows(
+        const T_KV * const __restrict__ KV, char * const __restrict__ staging, const int stride_KV,
+        const int k_VKQ_0, const int32_t * const __restrict__ indices) {
+    static_assert(row_bytes > 0 && row_bytes % 16 == 0, "staged rows must be whole 16 B chunks");
+    constexpr int cpr  = row_bytes/16;
+    constexpr int nthr = nwarps*warp_size;
+    const unsigned int staging_32 = ggml_cuda_cvta_generic_to_shared(staging);
+    const int tid = threadIdx.y*warp_size + threadIdx.x;
+#pragma unroll
+    for (int c0 = 0; c0 < I*cpr; c0 += nthr) {
+        const int c = c0 + tid;
+        if (c0 + nthr > I*cpr && c >= I*cpr) {
+            break;
+        }
+        const int i = c / cpr;
+        const int k = c % cpr;
+        int64_t i_KV = k_VKQ_0 + i;
+        if constexpr (KV_indirection) {
+            if (indices) {
+                i_KV = max(indices[k_VKQ_0 + i], 0); // as the f16 loaders: negative rows are padding, read row 0
+            }
+        }
+        cp_async_cg_16<0>(staging_32 + i*row_bytes + k*16, (const char *) (KV + i_KV*stride_KV) + k*16);
+    }
+}
+
+template <int warp_size, int nwarps, int I, int J, int stride_tile, bool use_swizzle, typename T_KV>
+static __device__ __forceinline__ void flash_attn_kopt_dequant_staged(
+        const char * const __restrict__ staging, half2 * const __restrict__ tile_KV, const int D2) {
+    if constexpr (std::is_same_v<T_KV, block_q4_0>) {
+        flash_attn_load_tile_dequant<warp_size, nwarps, I, J, stride_tile, false, false, block_q4_0, half2, 4, dequantize_V_q4_0<half, 4>, use_swizzle>::load(
+            (const block_q4_0 *) staging, tile_KV, D2, 2*D2/QK4_0, 0, I, nullptr);
+    } else if constexpr (std::is_same_v<T_KV, block_q8_0>) {
+        flash_attn_load_tile_dequant<warp_size, nwarps, I, J, stride_tile, false, false, block_q8_0, half2, 8, dequantize_V_q8_0<half, 8>, use_swizzle>::load(
+            (const block_q8_0 *) staging, tile_KV, D2, 2*D2/QK8_0, 0, I, nullptr);
+    } else {
+        static_assert(std::is_same_v<T_KV, void>, "staged K/V only for q4_0 and q8_0");
+    }
+}
+
 template<int DKQ, int DV, int ncols1, int ncols2, int nwarps,
     bool use_logit_softcap, bool bias_indexed, bool V_is_K_view, bool use_sparse, bool needs_fixup, bool is_fixup, bool last_iter, bool oob_check,
     typename T_A_KQ, typename T_B_KQ, typename T_C_KQ, typename T_A_VKQ, typename T_B_VKQ, typename T_C_VKQ,
@@ -613,6 +669,12 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
     constexpr int stride_tile_K = swz ? nbatch_K2 : nbatch_K2 + 4;
     constexpr int stride_tile_V = V_is_K_view ? stride_tile_K : (swz ? nbatch_V2 : nbatch_V2 + 4);
 
+    // kopt (GGML_CUDA_KOPT_FA_ROWS_DEQ): quantized K/V go through the staging area behind the mask tile
+    constexpr bool kv_staged = nstages > 1 && !std::is_same_v<T_K, half2>;
+    static_assert(!kv_staged || std::is_same_v<T_K, T_V>, "staged K/V need the same type");
+    char * const kv_staging = flash_attn_kopt_staging<ncols1, nbatch_fa, bias_indexed>(tile_mask);
+    GGML_UNUSED(kv_staging);
+
     const int k_VKQ_0 = kb0 * nbatch_fa;
 #if defined(TURING_MMA_AVAILABLE)
     T_C_KQ KQ_C[nbatch_fa/(np*(cols_per_warp == 8 ? T_C_KQ::I : T_C_KQ::J))];
@@ -629,8 +691,17 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
         constexpr bool use_cp_async = true;
         cp_async_wait_all();
         __syncthreads();
-        flash_attn_load_tile<warp_size, nwarps, nbatch_fa, 2*nbatch_V2, stride_tile_V, use_cp_async, oob_check, use_sparse, KV_indirection, swz, T_V, half2>
-            (V_h2, tile_V, nbatch_V2 < DV/2 ? nbatch_V2 : DV/2, stride_V, k_VKQ_0, k_VKQ_sup, indices);
+        if constexpr (kv_staged) {
+            // kopt: the raw K rows of this block are in the staging area: convert them into tile_K, then stage V
+            flash_attn_kopt_dequant_staged<warp_size, nwarps, nbatch_fa, 2*nbatch_K2, stride_tile_K, swz, T_K>
+                (kv_staging, tile_K, nbatch_K2 < DKQ/2 ? nbatch_K2 : DKQ/2);
+            __syncthreads();
+            flash_attn_kopt_load_raw_rows<warp_size, nwarps, nbatch_fa, flash_attn_kopt_staged_row_bytes<T_V, DV>(), KV_indirection, T_V>
+                (V_h2, kv_staging, stride_V, k_VKQ_0, indices);
+        } else {
+            flash_attn_load_tile<warp_size, nwarps, nbatch_fa, 2*nbatch_V2, stride_tile_V, use_cp_async, oob_check, use_sparse, KV_indirection, swz, T_V, half2>
+                (V_h2, tile_V, nbatch_V2 < DV/2 ? nbatch_V2 : DV/2, stride_V, k_VKQ_0, k_VKQ_sup, indices);
+        }
     } else {
         // the sparse mask values are gathered per element, always load them synchronously
         constexpr bool use_cp_async = nstages == 1 && !use_sparse;
@@ -996,6 +1067,12 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
         constexpr bool use_cp_async = true;
         cp_async_wait_all();
         __syncthreads();
+        if constexpr (kv_staged) {
+            // kopt: the raw V rows of this block are in the staging area: convert them into tile_V before VKQ reads it
+            flash_attn_kopt_dequant_staged<warp_size, nwarps, nbatch_fa, 2*nbatch_V2, stride_tile_V, swz, T_V>
+                (kv_staging, tile_V, nbatch_V2 < DV/2 ? nbatch_V2 : DV/2);
+            __syncthreads();
+        }
         if (!last_iter) {
             if (ncols2 > 1 || mask_h) {
                 flash_attn_ext_f16_load_mask<ncols1, nwarps, nbatch_fa, use_cp_async, oob_check, use_sparse>
@@ -1004,8 +1081,13 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
             if constexpr (bias_indexed) {
                 flash_attn_ext_f16_load_bias_bins<ncols1, nwarps, nbatch_fa>(bias, tile_mask, kb0_next*nbatch_fa, jt*ncols1, ne01);
             }
-            flash_attn_load_tile<warp_size, nwarps, nbatch_fa, 2*nbatch_K2, stride_tile_K, use_cp_async, oob_check, use_sparse, KV_indirection, swz, T_K, half2>
-                (K_h2, tile_K, nbatch_K2 < DKQ/2 ? nbatch_K2 : DKQ/2, stride_K, kb0_next*nbatch_fa, k_VKQ_sup, indices);
+            if constexpr (kv_staged) {
+                flash_attn_kopt_load_raw_rows<warp_size, nwarps, nbatch_fa, flash_attn_kopt_staged_row_bytes<T_K, DKQ>(), KV_indirection, T_K>
+                    (K_h2, kv_staging, stride_K, kb0_next*nbatch_fa, indices);
+            } else {
+                flash_attn_load_tile<warp_size, nwarps, nbatch_fa, 2*nbatch_K2, stride_tile_K, use_cp_async, oob_check, use_sparse, KV_indirection, swz, T_K, half2>
+                    (K_h2, tile_K, nbatch_K2 < DKQ/2 ? nbatch_K2 : DKQ/2, stride_K, kb0_next*nbatch_fa, k_VKQ_sup, indices);
+            }
         }
     }
 
@@ -1441,8 +1523,14 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
         if constexpr (bias_indexed) {
             flash_attn_ext_f16_load_bias_bins<ncols1, nwarps, nbatch_fa>(bias, tile_mask, kb0*nbatch_fa, jt*ncols1, ne01);
         }
-        flash_attn_load_tile<warp_size, nwarps, nbatch_fa, 2*nbatch_K2, stride_tile_K, use_cp_async, oob_check, use_sparse, KV_indirection, swz, T_K, half2>
-            (K_h2, tile_K, nbatch_K2 < DKQ/2 ? nbatch_K2 : DKQ/2, stride_K, kb0*nbatch_fa, k_VKQ_sup, indices);
+        if constexpr (!std::is_same_v<T_K, half2>) {
+            // kopt (GGML_CUDA_KOPT_FA_ROWS_DEQ): stage the raw K rows of the first block, see flash_attn_kopt_load_raw_rows
+            flash_attn_kopt_load_raw_rows<warp_size, nwarps, nbatch_fa, flash_attn_kopt_staged_row_bytes<T_K, DKQ>(), KV_indirection, T_K>
+                (K_h2, flash_attn_kopt_staging<ncols1, nbatch_fa, bias_indexed>(tile_mask), stride_K, kb0*nbatch_fa, indices);
+        } else {
+            flash_attn_load_tile<warp_size, nwarps, nbatch_fa, 2*nbatch_K2, stride_tile_K, use_cp_async, oob_check, use_sparse, KV_indirection, swz, T_K, half2>
+                (K_h2, tile_K, nbatch_K2 < DKQ/2 ? nbatch_K2 : DKQ/2, stride_K, kb0*nbatch_fa, k_VKQ_sup, indices);
+        }
     }
 
     // kb0_start is always < kb0_stop so the last iter can be executed unconditionally.
@@ -2217,9 +2305,12 @@ void ggml_cuda_flash_attn_ext_mma_f16_case_impl(ggml_backend_cuda_context & ctx,
 
     const size_t nbytes_shared_KV = nstages <= 1 ? nbytes_shared_KV_1stage : nbytes_shared_KV_2stage;
 
+    // kopt (GGML_CUDA_KOPT_FA_ROWS_DEQ): the staging rows of the quantized K/V instances sit behind the mask tile (0 for f16)
+    const size_t nbytes_shared_staging   = nstages > 1 ? size_t(nbatch_fa) * flash_attn_kopt_staged_row_bytes<T_K, DKQ>() : 0;
+
     const size_t nbytes_shared_total = std::max(nbytes_shared_combine, Q_in_reg ?
-        std::max(nbytes_shared_Q,  nbytes_shared_KV + nbytes_shared_mask) :
-                 nbytes_shared_Q + nbytes_shared_KV + nbytes_shared_mask);
+        std::max(nbytes_shared_Q,  nbytes_shared_KV + nbytes_shared_mask + nbytes_shared_staging) :
+                 nbytes_shared_Q + nbytes_shared_KV + nbytes_shared_mask + nbytes_shared_staging);
 
     float logit_softcap;
     memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
@@ -2234,7 +2325,8 @@ void ggml_cuda_flash_attn_ext_mma_f16_case_impl(ggml_backend_cuda_context & ctx,
     if (logit_softcap == 0.0f) {
         constexpr bool use_logit_softcap = false;
 #if !defined(GGML_USE_MUSA)
-        if constexpr (ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(DKQ, DV, ncols1, ncols2)) {
+        // kopt (GGML_CUDA_KOPT_FA_ROWS_DEQ): the quantized K/V instances have no sparse gather (fattn.cu never asks for one)
+        if constexpr (ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(DKQ, DV, ncols1, ncols2) && type_K == GGML_TYPE_F16 && type_V == GGML_TYPE_F16) {
             if (ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, ncols1, ncols2)) {
                 constexpr bool use_sparse_kernel = true;
                 fattn_kernel = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, bias_indexed, V_is_K_view, use_sparse_kernel, type_K, type_V>;
@@ -2280,8 +2372,11 @@ void ggml_cuda_flash_attn_ext_mma_f16_case_impl(ggml_backend_cuda_context & ctx,
     }
 
     const bool async_kv_preload = nstages == 2 && !use_sparse;
+    // kopt (GGML_CUDA_KOPT_FA_ROWS_DEQ): quantized K/V instances read the cache in place, only f16 instances need the f16 copy
+    constexpr bool need_f16_K = type_K == GGML_TYPE_F16;
+    constexpr bool need_f16_V = type_V == GGML_TYPE_F16;
     launch_fattn<DV, ncols1, ncols2, T_K, T_V>
-        (ctx, dst, fattn_kernel, nwarps, nbytes_shared_total, nbatch_fa, true, true, true, use_sparse, warp_size_host, async_kv_preload);
+        (ctx, dst, fattn_kernel, nwarps, nbytes_shared_total, nbatch_fa, need_f16_K, need_f16_V, true, use_sparse, warp_size_host, async_kv_preload);
 }
 
 template <int DKQ, int DV, int ncols1, int ncols2, ggml_type type_K = GGML_TYPE_F16, ggml_type type_V = GGML_TYPE_F16>
@@ -2366,6 +2461,10 @@ extern DECL_FATTN_MMA_F16_CASE(576, 512, 4, 16, GGML_TYPE_F16, GGML_TYPE_F16);
 // Mistral Small 4 (DKQ=320, DV=256), GQA=32-only build:
 extern DECL_FATTN_MMA_F16_CASE(320, 256,  1, 32, GGML_TYPE_F16, GGML_TYPE_F16);
 extern DECL_FATTN_MMA_F16_CASE(320, 256,  2, 32, GGML_TYPE_F16, GGML_TYPE_F16);
+
+// kopt (GGML_CUDA_KOPT_FA_ROWS_DEQ): the QSA prompt lists of Qwen4 (8 tokens x GQA 8, D 256) with q4_0/q8_0 K/V read in place
+extern DECL_FATTN_MMA_F16_CASE(256, 256,  8,  8, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0);
+extern DECL_FATTN_MMA_F16_CASE(256, 256,  8,  8, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
 
 // For GLM 4.7 Flash
 extern DECL_FATTN_MMA_F16_CASE(576, 512,  4,  4, GGML_TYPE_F16, GGML_TYPE_F16);

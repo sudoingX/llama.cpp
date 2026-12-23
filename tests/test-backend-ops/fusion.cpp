@@ -4260,6 +4260,227 @@ struct test_l2_norm_batch : public test_case {
 #pragma optimize("", off)
 #endif
 
+// kopt: SCALE -> VIEW -> SILU of the qwen4exp hyper-connection mix (GGML_CUDA_KOPT_HCSILU)
+struct test_kopt_hcsilu : public test_case {
+    const int64_t n;      // rows of the scaled matmul output (lo + inject)
+    const int64_t n_silu; // lo rows
+    const int64_t nt;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "KOPT_HCSILU";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR3(n, n_silu, nt);
+    }
+
+    test_kopt_hcsilu(int64_t n = 260, int64_t n_silu = 256, int64_t nt = 4) : n(n), n_silu(n_silu), nt(nt) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, nt);
+        ggml_set_name(x, "x");
+        ggml_tensor * s = ggml_scale(ctx, x, 0.25f);
+        ggml_set_name(s, "lo_inject");
+        ggml_tensor * lo  = ggml_view_2d(ctx, s, n_silu, nt, s->nb[1], 0);
+        ggml_tensor * inj = ggml_view_2d(ctx, s, n - n_silu, nt, s->nb[1], n_silu*s->nb[0]);
+        lo = ggml_silu(ctx, lo);
+        ggml_set_name(lo, "lo");
+        ggml_tensor * out = ggml_concat(ctx, lo, ggml_cont(ctx, inj), 0);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
+// kopt: RMS_NORM -> MUL(w) -> SIGMOID(z view) -> MUL, the qwen4exp gated GDN norm (GGML_CUDA_KOPT_GNORM)
+struct test_kopt_gnorm : public test_case {
+    const std::array<int64_t, 4> ne;
+    const bool z_view; // z a strided view of a wider tensor, as the z part of the qkvz matmul output
+    const bool swap;   // gate is the first MUL operand
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "KOPT_GNORM";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR3(ne, z_view, swap);
+    }
+
+    test_kopt_gnorm(std::array<int64_t, 4> ne = {128, 32, 4, 1}, bool z_view = true, bool swap = false) : ne(ne), z_view(z_view), swap(swap) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
+        ggml_set_name(x, "x");
+        ggml_tensor * w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne[0]);
+        ggml_set_name(w, "w");
+        ggml_tensor * z = nullptr;
+        if (z_view) {
+            std::array<int64_t, 4> ne_b = ne;
+            ne_b[0] *= 3;
+            ggml_tensor * base = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne_b.data());
+            ggml_set_name(base, "qkvz");
+            z = ggml_view_4d(ctx, base, ne[0], ne[1], ne[2], ne[3], base->nb[1], base->nb[2], base->nb[3], 2*ne[0]*base->nb[0]);
+        } else {
+            z = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
+        }
+        ggml_set_name(z, "z");
+        ggml_tensor * n = ggml_rms_norm(ctx, x, 1e-6f);
+        n = ggml_mul(ctx, n, w);
+        ggml_tensor * g = ggml_sigmoid(ctx, z);
+        ggml_tensor * out = swap ? ggml_mul(ctx, g, n) : ggml_mul(ctx, n, g);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
+// kopt: SIGMOID([1,T]) -> MUL(broadcast) -> ADD, the qwen4exp shared expert gate (GGML_CUDA_KOPT_SHGATE)
+struct test_kopt_shgate : public test_case {
+    const int64_t n;
+    const int64_t nt;
+    const bool swap; // ADD(b, m) instead of ADD(m, b)
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "KOPT_SHGATE";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR3(n, nt, swap);
+    }
+
+    test_kopt_shgate(int64_t n = 2048, int64_t nt = 4, bool swap = false) : n(n), nt(nt), swap(swap) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, nt);
+        ggml_set_name(a, "shexp");
+        ggml_tensor * gl = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, nt);
+        ggml_set_name(gl, "gate_logit");
+        ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, nt);
+        ggml_set_name(b, "moe_out");
+        ggml_tensor * g = ggml_sigmoid(ctx, gl);
+        ggml_tensor * m = ggml_mul(ctx, a, g);
+        ggml_tensor * out = swap ? ggml_add(ctx, b, m) : ggml_add(ctx, m, b);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
+// kopt: 3 independent GET_ROWS with views between them, the qwen4exp GDN pending-cache gathers (GGML_CUDA_KOPT_GETROWS)
+struct test_kopt_getrows : public test_case {
+    const int64_t n_cache; // rows of each cache
+    const int64_t n_ids;   // rows gathered
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "KOPT_GETROWS";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR2(n_cache, n_ids);
+    }
+
+    test_kopt_getrows(int64_t n_cache = 4, int64_t n_ids = 1) : n_cache(n_cache), n_ids(n_ids) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_ids);
+        ggml_set_name(ids, "s_copy");
+        const int64_t widths[3] = { 12288, 24576, 384 };
+        ggml_tensor * g[3];
+        for (int k = 0; k < 3; ++k) {
+            ggml_tensor * c = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, widths[k], n_cache);
+            ggml_set_name(c, k == 0 ? "cache_spk" : k == 1 ? "cache_spv" : "cache_spgb");
+            g[k] = ggml_reshape_2d(ctx, ggml_get_rows(ctx, c, ids), widths[k], n_ids);
+        }
+        ggml_tensor * out = ggml_concat(ctx, g[0], ggml_concat(ctx, g[1], g[2], 0), 0);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (ggml_is_view_op(t->op)) {
+                continue;
+            }
+            if (t->type == GGML_TYPE_I32) {
+                std::vector<int> data(ggml_nelements(t));
+                for (size_t i = 0; i < data.size(); i++) {
+                    data[i] = rand() % n_cache;
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(int));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
+// kopt: SCALE -> VIEW -> SILU -> MUL_MAT(weights) of the qwen4exp hc mix up projection (GGML_CUDA_KOPT_HCUP)
+struct test_kopt_hcup : public test_case {
+    const ggml_type type_w;
+    const int64_t   n_raw;  // rows of the scaled down_inject output (lo + inject)
+    const int64_t   k;      // lo rows = K of the up projection
+    const int64_t   m;      // rows of the up projection
+    const int64_t   nt;
+    const bool      hcpre; // the gated DSV4_HC_PRE over 4 streams reads the result (GGML_CUDA_KOPT_HCPRE)
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "KOPT_HCUP";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    bool use_weight_context() override { return true; }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR6(type_w, n_raw, k, m, nt, hcpre);
+    }
+
+    test_kopt_hcup(ggml_type type_w = GGML_TYPE_Q6_K, int64_t n_raw = 260, int64_t k = 256, int64_t m = 8192, int64_t nt = 6,
+            bool hcpre = false)
+        : type_w(type_w), n_raw(n_raw), k(k), m(m), nt(nt), hcpre(hcpre) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        return build_graph(ctx, ctx);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        ggml_tensor * w = ggml_new_tensor_2d(ctx_weights, type_w, k, m);
+        ggml_set_name(w, "hc_up");
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_raw, nt);
+        ggml_set_name(x, "x");
+        ggml_tensor * s = ggml_scale(ctx, x, 0.25f);
+        ggml_set_name(s, "lo_inject");
+        ggml_tensor * lo  = ggml_view_2d(ctx, s, k, nt, s->nb[1], 0);
+        ggml_tensor * inj = ggml_view_2d(ctx, s, n_raw - k, nt, s->nb[1], k*s->nb[0]);
+        lo = ggml_silu(ctx, lo);
+        ggml_tensor * up = ggml_mul_mat(ctx, w, lo);
+        ggml_set_name(up, "hc_gate");
+        if (hcpre) {
+            ggml_tensor * xn = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, m/4, 4, nt);
+            ggml_set_name(xn, "xn");
+            up = ggml_dsv4_hc_pre_gated(ctx, xn, ggml_reshape_3d(ctx, up, m/4, 4, nt), 0.25f);
+            ggml_set_name(up, "hc_mixed");
+        }
+        ggml_tensor * out = ggml_concat(ctx, up, ggml_cont(ctx, inj), 0);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases) {
 
     // fused relu + sqr (squared ReLU)
@@ -5182,6 +5403,50 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 32,   8, 1));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,   1, 1, false, 4));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,  64, 1, false, 4));
+
+    // kopt: elementwise fusions of the qwen4exp decode graph
+    for (int64_t nt : {1, 4, 6, 33}) {
+        test_cases.emplace_back(new test_kopt_hcsilu(260, 256, nt));
+        test_cases.emplace_back(new test_kopt_gnorm({128, 32, nt, 1}, true, false));
+        test_cases.emplace_back(new test_kopt_gnorm({128, 32, nt, 1}, false, true));
+        test_cases.emplace_back(new test_kopt_shgate(2048, nt, false));
+        test_cases.emplace_back(new test_kopt_shgate(2048, nt, true));
+    }
+    test_cases.emplace_back(new test_kopt_hcsilu(300, 37, 3));
+    test_cases.emplace_back(new test_kopt_gnorm({512, 3, 2, 2}, true, false));
+    test_cases.emplace_back(new test_kopt_gnorm({4096, 2, 3, 1}, false, false));
+    test_cases.emplace_back(new test_kopt_shgate(1000, 7, true));
+    test_cases.emplace_back(new test_kopt_getrows(4, 1));
+    test_cases.emplace_back(new test_kopt_getrows(9, 3));
+    for (int64_t nt : {1, 2, 4, 6, 8}) {
+        test_cases.emplace_back(new test_kopt_hcup(GGML_TYPE_Q6_K, 260, 256, 8192, nt));
+    }
+    test_cases.emplace_back(new test_kopt_hcup(GGML_TYPE_Q5_K, 260, 256, 8192, 6));
+    test_cases.emplace_back(new test_kopt_hcup(GGML_TYPE_Q8_0, 520, 512, 2048, 5));
+    test_cases.emplace_back(new test_kopt_hcup(GGML_TYPE_Q6_K, 512, 512, 1000, 3));
+    for (int64_t nt : {1, 2, 4, 5, 6, 8}) {
+        test_cases.emplace_back(new test_kopt_hcup(GGML_TYPE_Q6_K, 260, 256, 8192, nt, true));
+    }
+    test_cases.emplace_back(new test_kopt_hcup(GGML_TYPE_Q5_K, 260, 256, 8192, 6, true));
+    test_cases.emplace_back(new test_kopt_hcup(GGML_TYPE_Q8_0, 520, 512, 4000, 3, true));
+    // kopt: TOPKV over the vocab with -inf scores (test_top_k_inf lives with the fusion tests)
+    for (int k : { 1, 10, 20, 64 }) {
+        test_cases.emplace_back(new test_top_k_inf({248320, 1, 1, 1}, k));
+    }
+
+    // GGML_CUDA_KOPT_SHGLU: gate/up/SWIGLU at the few-row MMQ widths (Qwen4 shared expert: Q8_0, 512 rows, k 2048, 6 tokens)
+    for (ggml_type type : { GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K }) {
+        for (int m_batch : { 3, 4, 5, 6, 8, 9, 16, 24 }) {
+            test_cases.emplace_back(new test_mul_mat_fusion(type, GGML_GLU_OP_SWIGLU, m_batch, 512, 2048, false, 1, 1, false, false, true, false, { 1, 1 }));
+        }
+        for (int m_batch : { 6, 16 }) {
+            test_cases.emplace_back(new test_mul_mat_fusion(type, GGML_GLU_OP_SWIGLU, m_batch, 1000, 4096, false, 1, 1, false, false, true, false, { 1, 1 }));
+        }
+        test_cases.emplace_back(new test_mul_mat_fusion(type, GGML_GLU_OP_SWIGLU, 6, 512, 2048, false, 1, 1, false, false, true, false, { 2, 3 }));
+    }
+    // kopt: the Qwen4-35B-A3B head layout (16 k heads, 32 v heads), for GGML_CUDA_KOPT_GDN_LB
+    test_cases.emplace_back(new test_gdn_prologue(16, 2,  4, 1, true,  true,  false));
+    test_cases.emplace_back(new test_gdn_prologue(16, 2,  1, 1, false, false, false));
 }
 #ifdef _MSC_VER
 #pragma optimize("", on)
@@ -5240,4 +5505,18 @@ void add_perf_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         test_cases.emplace_back(new test_l2_norm_batch(GGML_TYPE_F32, { n, 16, 16, 1 }, 2, 1e-12f, true));
         test_cases.emplace_back(new test_l2_norm_batch(GGML_TYPE_F32, { n, 16, 16, 1 }, 4, 1e-12f, true));
     }
+
+    // kopt: whole-graph perf of the qwen4exp fusions
+    for (int64_t nt : {1, 6}) {
+        test_cases.emplace_back(new test_kopt_hcup(GGML_TYPE_Q6_K, 260, 256, 8192, nt, false));
+        test_cases.emplace_back(new test_kopt_hcup(GGML_TYPE_Q6_K, 260, 256, 8192, nt, true));
+    }
+    test_cases.emplace_back(new test_kopt_getrows(9, 1));
+    test_cases.emplace_back(new test_gdn_prologue(16, 2, 4, 1, true,  true,  false));
+    test_cases.emplace_back(new test_gdn_prologue(16, 2, 1, 1, false, false, false));
+    // the fused gate/up + SWIGLU of the same experts
+    for (int n : {1, 5, 6}) {
+        test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_IQ4_XS, GGML_GLU_OP_SWIGLU, 512, n, 2048, true, 256, 8, true));
+    }
+
 }

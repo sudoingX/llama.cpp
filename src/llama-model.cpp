@@ -32,6 +32,7 @@
 #include <map>
 #include <numeric>
 #include <regex>
+#include <thread>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -2222,6 +2223,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     load_tensors_hadamard();
+    load_tensors_draft_head();
+    load_tensors_draft_layer();
+    load_tensors_draft_layer_gpu();
 
     return true;
 }
@@ -2401,6 +2405,370 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
 
 // make one Hadamard matrix per block size and one sign vector per width (the GGUF does not contain them)
 // each tensor goes on the buffer type of its weights (never a CPU extra type), and each transform goes in hdmd.rot or hdmd.inv
+// experimental: MTP drafts score only the most frequent tokens. LLAMA_DRAFT_VOCAB names a file of token
+// ids, most frequent first, and the first LLAMA_DRAFT_VOCAB_N of them (default 32768) are kept. LLAMA_DRAFT_HEAD_TYPE
+// (q8_0, q4_0, ...) requantizes the kept rows. The target pass still scores the whole vocabulary and verifies every
+// draft, so this changes how many drafts get accepted, never which tokens come out.
+void llama_model_base::load_tensors_draft_head() {
+    const char * path = getenv("LLAMA_DRAFT_VOCAB");
+    if (!path || !*path || !output || hparams.n_layer_nextn == 0 || output->buffer == nullptr) {
+        return;
+    }
+    const int64_t n_embd_out  = output->ne[0];
+    const int64_t n_vocab_out = output->ne[1];
+    int64_t n_keep = 32768;
+    if (const char * s = getenv("LLAMA_DRAFT_VOCAB_N")) {
+        n_keep = std::max<int64_t>(1, atoll(s));
+    }
+
+    std::vector<int32_t> ids;
+    {
+        FILE * f = fopen(path, "r");
+        if (!f) {
+            throw std::runtime_error(format("LLAMA_DRAFT_VOCAB: cannot read %s", path));
+        }
+        std::vector<char> seen(n_vocab_out, 0);
+        long long v;
+        while ((int64_t) ids.size() < n_keep && fscanf(f, "%lld", &v) == 1) {
+            if (v >= 0 && v < n_vocab_out && !seen[v]) {
+                seen[v] = 1;
+                ids.push_back((int32_t) v);
+            }
+        }
+        fclose(f);
+    }
+    if (ids.empty()) {
+        throw std::runtime_error(format("LLAMA_DRAFT_VOCAB: no token ids in %s", path));
+    }
+    std::sort(ids.begin(), ids.end());
+    const int64_t n_kept = ids.size();
+
+    const ggml_type src_type = output->type;
+    ggml_type dst_type = src_type;
+    if (const char * s = getenv("LLAMA_DRAFT_HEAD_TYPE")) {
+        bool found = false;
+        for (int t = 0; t < GGML_TYPE_COUNT; ++t) {
+            const char * name = ggml_type_name((ggml_type) t);
+            if (name && strcmp(name, s) == 0 && ggml_get_type_traits((ggml_type) t)->blck_size > 0) {
+                dst_type = (ggml_type) t;
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            throw std::runtime_error(format("LLAMA_DRAFT_HEAD_TYPE: unknown type %s", s));
+        }
+    }
+
+    const size_t src_row = ggml_row_size(src_type, n_embd_out);
+    const size_t dst_row = ggml_row_size(dst_type, n_embd_out);
+    std::vector<uint8_t> full(ggml_nbytes(output));
+    ggml_backend_tensor_get(output, full.data(), 0, full.size());
+
+    std::vector<uint8_t> kept((size_t) n_kept * dst_row);
+    if (dst_type == src_type) {
+        for (int64_t i = 0; i < n_kept; ++i) {
+            memcpy(kept.data() + (size_t) i * dst_row, full.data() + (size_t) ids[i] * src_row, src_row);
+        }
+    } else {
+        const auto * tt = ggml_get_type_traits(src_type);
+        if (src_type != GGML_TYPE_F32 && !tt->to_float) {
+            throw std::runtime_error("LLAMA_DRAFT_HEAD_TYPE: the output type has no dequantizer");
+        }
+        std::vector<float> rows((size_t) n_kept * n_embd_out);
+        for (int64_t i = 0; i < n_kept; ++i) {
+            const void * src = full.data() + (size_t) ids[i] * src_row;
+            if (src_type == GGML_TYPE_F32) {
+                memcpy(rows.data() + (size_t) i * n_embd_out, src, src_row);
+            } else {
+                tt->to_float(src, rows.data() + (size_t) i * n_embd_out, n_embd_out);
+            }
+        }
+        ggml_quantize_init(dst_type);
+        ggml_quantize_chunk(dst_type, rows.data(), kept.data(), 0, n_kept, n_embd_out, nullptr);
+    }
+    full.clear();
+    full.shrink_to_fit();
+
+    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(output->buffer);
+    if (ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft)) {
+        if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+            buft = ggml_backend_dev_buffer_type(dev);
+        }
+    }
+    ggml_init_params params = {
+        /*.mem_size   =*/ 2*ggml_tensor_overhead(),
+        /*.mem_buffer =*/ NULL,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr ctx { ggml_init(params) };
+    if (!ctx) {
+        throw std::runtime_error("failed to create the draft head context");
+    }
+    output_draft = ggml_new_tensor_2d(ctx.get(), dst_type, n_embd_out, n_kept);
+    ggml_set_name(output_draft, "output_draft.weight");
+    output_draft_ids = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, n_kept);
+    ggml_set_name(output_draft_ids, "output_draft.ids");
+    ggml_backend_buffer_ptr buffer { ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft) };
+    if (!buffer) {
+        throw std::runtime_error(format("unable to allocate the %s draft head buffer", ggml_backend_buft_name(buft)));
+    }
+    ggml_backend_buffer_set_usage(buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    ggml_backend_tensor_set(output_draft, kept.data(), 0, kept.size());
+    ggml_backend_tensor_set(output_draft_ids, ids.data(), 0, ids.size() * sizeof(int32_t));
+    std::vector<ggml_backend_buffer_ptr> buffers;
+    buffers.emplace_back(std::move(buffer));
+    pimpl->ctxs_bufs.emplace_back(std::move(ctx), std::move(buffers));
+
+    LLAMA_LOG_WARN("%s: MTP draft head: %lld of %lld tokens from %s, %s, %.1f MiB on %s\n", __func__,
+            (long long) n_kept, (long long) n_vocab_out, path, ggml_type_name(dst_type),
+            kept.size() / 1048576.0, ggml_backend_buft_name(buft));
+}
+
+// experimental: LLAMA_DRAFT_LAYER_TYPE=<type> requantizes the q8_0 weights of the MTP (nextn) layers
+// at load. Only the draft context's graphs (the catch-up and the draft steps) read those layers, the target graph never
+// does, so this changes how many drafts get accepted and never what the target outputs. The tensor keeps its pointer:
+// its type, strides, data and buffer move to the requantized copy, so every graph that holds it reads the new one.
+void llama_model_base::load_tensors_draft_layer() {
+    const char * s = getenv("LLAMA_DRAFT_LAYER_TYPE");
+    if (!s || !*s || hparams.n_layer_nextn == 0) {
+        return;
+    }
+    ggml_type dst_type = GGML_TYPE_COUNT;
+    for (int t = 0; t < GGML_TYPE_COUNT; ++t) {
+        const char * name = ggml_type_name((ggml_type) t);
+        if (name && strcmp(name, s) == 0 && ggml_get_type_traits((ggml_type) t)->blck_size > 0) {
+            dst_type = (ggml_type) t;
+            break;
+        }
+    }
+    if (dst_type == GGML_TYPE_COUNT) {
+        throw std::runtime_error(format("LLAMA_DRAFT_LAYER_TYPE: unknown type %s", s));
+    }
+
+    const uint32_t il0 = hparams.n_layer();
+    const uint32_t il1 = hparams.n_layer_all;
+    size_t n_src = 0;
+    size_t n_dst = 0;
+    int    n_done = 0;
+    ggml_quantize_init(dst_type);
+
+    for (auto & [name, t] : tensors_by_name) {
+        int il = -1;
+        if (sscanf(name.c_str(), "blk.%d.", &il) != 1 || il < (int) il0 || il >= (int) il1) {
+            continue;
+        }
+        if (t->type != GGML_TYPE_Q8_0 || t->buffer == nullptr || t->ne[0] % ggml_blck_size(dst_type) != 0) {
+            continue;
+        }
+        const int64_t n_per_row = t->ne[0];
+        const int64_t nrows     = ggml_nrows(t);
+
+        std::vector<uint8_t> src(ggml_nbytes(t));
+        ggml_backend_tensor_get(t, src.data(), 0, src.size());
+        std::vector<float> f32((size_t) nrows * n_per_row);
+        ggml_get_type_traits(t->type)->to_float(src.data(), f32.data(), nrows * n_per_row);
+        src.clear();
+        src.shrink_to_fit();
+
+        const size_t dst_row = ggml_row_size(dst_type, n_per_row);
+        std::vector<uint8_t> dst((size_t) nrows * dst_row);
+        const int n_threads = std::max(1, (int) std::thread::hardware_concurrency());
+        std::vector<std::thread> workers;
+        const int64_t chunk = (nrows + n_threads - 1) / n_threads;
+        for (int w = 0; w < n_threads; ++w) {
+            const int64_t r0 = w * chunk;
+            const int64_t r1 = std::min(nrows, r0 + chunk);
+            if (r0 >= r1) {
+                break;
+            }
+            workers.emplace_back([&, r0, r1]() {
+                ggml_quantize_chunk(dst_type, f32.data(), dst.data(), r0 * n_per_row, r1 - r0, n_per_row, nullptr);
+            });
+        }
+        for (auto & w : workers) {
+            w.join();
+        }
+
+        ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(t->buffer);
+        if (ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft)) {
+            if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+                buft = ggml_backend_dev_buffer_type(dev);
+            }
+        }
+        ggml_init_params params = {
+            /*.mem_size   =*/ ggml_tensor_overhead(),
+            /*.mem_buffer =*/ NULL,
+            /*.no_alloc   =*/ true,
+        };
+        ggml_context_ptr ctx { ggml_init(params) };
+        ggml_tensor * q = ggml_new_tensor(ctx.get(), dst_type, GGML_MAX_DIMS, t->ne);
+        ggml_backend_buffer_ptr buffer { ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft) };
+        if (!buffer) {
+            throw std::runtime_error(format("LLAMA_DRAFT_LAYER_TYPE: unable to allocate %s for %s", ggml_backend_buft_name(buft), name.c_str()));
+        }
+        ggml_backend_buffer_set_usage(buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        ggml_backend_tensor_set(q, dst.data(), 0, dst.size());
+
+        n_src += ggml_nbytes(t);
+        n_dst += ggml_nbytes(q);
+
+        // the tensor keeps its address and name, it now describes the requantized copy
+        t->type = dst_type;
+        for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+            t->nb[i] = q->nb[i];
+        }
+        t->data   = q->data;
+        t->buffer = q->buffer;
+
+        std::vector<ggml_backend_buffer_ptr> buffers;
+        buffers.emplace_back(std::move(buffer));
+        pimpl->ctxs_bufs.emplace_back(std::move(ctx), std::move(buffers));
+        n_done++;
+    }
+
+    LLAMA_LOG_WARN("%s: MTP draft layers %u..%u: %d q8_0 tensors requantized to %s, %.1f -> %.1f MiB\n", __func__,
+            il0, il1 - 1, n_done, ggml_type_name(dst_type), n_src / 1048576.0, n_dst / 1048576.0);
+}
+
+// kopt: LLAMA_DRAFT_LAYER_GPU=1 moves the weights of the MTP (nextn) layers that sit in host memory
+// (the experts that --cpu-moe keeps in RAM) to the GPU that holds the output head. Only the draft context reads these
+// layers, and it has no MoE cache, so with --cpu-moe every catch-up and every draft step runs the MTP experts on the
+// CPU, a GPU -> CPU -> GPU round trip each. The target graph never reads them, so the target output cannot change;
+// the MoE cache, created later with the context, skips a layer whose experts are not all in CPU memory.
+// LLAMA_DRAFT_LAYER_GPU_TYPE=<type> requantizes them on the way (e.g. q4_0, less VRAM), otherwise the bytes are copied.
+void llama_model_base::load_tensors_draft_layer_gpu() {
+    const char * s = getenv("LLAMA_DRAFT_LAYER_GPU");
+    if (!s || atoi(s) == 0 || hparams.n_layer_nextn == 0 || !output || output->buffer == nullptr) {
+        return;
+    }
+    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(output->buffer);
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+    if (dev == nullptr || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU || ggml_backend_buft_is_host(buft)) {
+        LLAMA_LOG_WARN("%s: LLAMA_DRAFT_LAYER_GPU: the output head is not on a GPU, nothing moved\n", __func__);
+        return;
+    }
+
+    ggml_type req_type = GGML_TYPE_COUNT;
+    if (const char * ts = getenv("LLAMA_DRAFT_LAYER_GPU_TYPE")) {
+        for (int t = 0; t < GGML_TYPE_COUNT; ++t) {
+            const char * name = ggml_type_name((ggml_type) t);
+            if (name && strcmp(name, ts) == 0 && ggml_get_type_traits((ggml_type) t)->blck_size > 0) {
+                req_type = (ggml_type) t;
+                break;
+            }
+        }
+        if (req_type == GGML_TYPE_COUNT) {
+            throw std::runtime_error(format("LLAMA_DRAFT_LAYER_GPU_TYPE: unknown type %s", ts));
+        }
+        ggml_quantize_init(req_type);
+    }
+
+    const uint32_t il0 = hparams.n_layer();
+    const uint32_t il1 = hparams.n_layer_all;
+    size_t n_src = 0;
+    size_t n_dst = 0;
+    int    n_done = 0;
+
+    for (auto & [name, t] : tensors_by_name) {
+        int il = -1;
+        if (sscanf(name.c_str(), "blk.%d.", &il) != 1 || il < (int) il0 || il >= (int) il1) {
+            continue;
+        }
+        if (t->buffer == nullptr || !ggml_backend_buffer_is_host(t->buffer) || t->data == nullptr || !ggml_is_contiguous(t)) {
+            continue;
+        }
+        // keep the layout the CPU used, a repacked buffer has none we can copy
+        {
+            ggml_backend_buffer_type_t tb = ggml_backend_buffer_get_type(t->buffer);
+            bool extra = false;
+            if (ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU)) {
+                auto fn = (ggml_backend_dev_get_extra_bufts_t)
+                    ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(cpu_dev), "ggml_backend_dev_get_extra_bufts");
+                for (ggml_backend_buffer_type_t * it = fn ? fn(cpu_dev) : nullptr; it && *it; ++it) {
+                    extra = extra || *it == tb;
+                }
+            }
+            if (extra) {
+                continue;
+            }
+        }
+
+        ggml_type dst_type = t->type;
+        if (req_type != GGML_TYPE_COUNT && ggml_is_quantized(t->type) && t->ne[0] % ggml_blck_size(req_type) == 0) {
+            dst_type = req_type;
+        }
+
+        ggml_init_params params = {
+            /*.mem_size   =*/ ggml_tensor_overhead(),
+            /*.mem_buffer =*/ NULL,
+            /*.no_alloc   =*/ true,
+        };
+        ggml_context_ptr ctx { ggml_init(params) };
+        ggml_tensor * q = ggml_new_tensor(ctx.get(), dst_type, GGML_MAX_DIMS, t->ne);
+        ggml_backend_buffer_ptr buffer { ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft) };
+        if (!buffer) {
+            throw std::runtime_error(format("LLAMA_DRAFT_LAYER_GPU: unable to allocate %s for %s", ggml_backend_buft_name(buft), name.c_str()));
+        }
+        ggml_backend_buffer_set_usage(buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+        if (dst_type == t->type) {
+            ggml_backend_tensor_set(q, t->data, 0, ggml_nbytes(t));
+        } else {
+            const int64_t n_per_row = t->ne[0];
+            const int64_t nrows     = ggml_nrows(t);
+            std::vector<float> f32((size_t) nrows * n_per_row);
+            if (t->type == GGML_TYPE_F32) {
+                memcpy(f32.data(), t->data, f32.size()*sizeof(float));
+            } else {
+                const auto * tt = ggml_get_type_traits(t->type);
+                if (!tt->to_float) {
+                    throw std::runtime_error(format("LLAMA_DRAFT_LAYER_GPU_TYPE: %s has no dequantizer", ggml_type_name(t->type)));
+                }
+                tt->to_float(t->data, f32.data(), nrows * n_per_row);
+            }
+            std::vector<uint8_t> dst((size_t) nrows * ggml_row_size(dst_type, n_per_row));
+            const int n_threads = std::max(1, (int) std::thread::hardware_concurrency());
+            std::vector<std::thread> workers;
+            const int64_t chunk = (nrows + n_threads - 1) / n_threads;
+            for (int w = 0; w < n_threads; ++w) {
+                const int64_t r0 = w * chunk;
+                const int64_t r1 = std::min(nrows, r0 + chunk);
+                if (r0 >= r1) {
+                    break;
+                }
+                workers.emplace_back([&, r0, r1]() {
+                    ggml_quantize_chunk(dst_type, f32.data(), dst.data(), r0 * n_per_row, r1 - r0, n_per_row, nullptr);
+                });
+            }
+            for (auto & w : workers) {
+                w.join();
+            }
+            ggml_backend_tensor_set(q, dst.data(), 0, dst.size());
+        }
+
+        n_src += ggml_nbytes(t);
+        n_dst += ggml_nbytes(q);
+
+        // the tensor keeps its address and name, it now describes the device copy (the host bytes stay allocated)
+        t->type = dst_type;
+        for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+            t->nb[i] = q->nb[i];
+        }
+        t->data   = q->data;
+        t->buffer = q->buffer;
+
+        std::vector<ggml_backend_buffer_ptr> buffers;
+        buffers.emplace_back(std::move(buffer));
+        pimpl->ctxs_bufs.emplace_back(std::move(ctx), std::move(buffers));
+        n_done++;
+    }
+
+    LLAMA_LOG_WARN("%s: MTP draft layers %u..%u: %d host tensors moved to %s%s%s, %.1f -> %.1f MiB\n", __func__,
+            il0, il1 - 1, n_done, ggml_backend_buft_name(buft), req_type != GGML_TYPE_COUNT ? " as " : "",
+            req_type != GGML_TYPE_COUNT ? ggml_type_name(req_type) : "", n_src / 1048576.0, n_dst / 1048576.0);
+}
+
 void llama_model_base::load_tensors_hadamard() {
     if (hdmd.weight_blocks.empty() && hdmd.inverse_blocks.empty()) {
         return;
@@ -3096,6 +3464,29 @@ ggml_tensor * llama_model::get_rope_factors(const llama_cparams & cparams, int i
     return layers[il].rope_short;
 }
 
+// kopt (LLAMA_KOPT_DRAFT_RING): with LLAMA_DRAFT_ATTN_WINDOW=W the qwen4exp MTP draft
+// block attends only its newest W cells, but its cache was sized to the whole window and kept an indexer cache it never reads:
+// f16 K/V + indexer 2.5 KiB per cell, 2,560 MiB at a 1M window. =1 makes the draft cache a ring of W + n_ubatch cells (padded to
+// 256) that masks and reuses the cells past the window (the SWA rule, standard type, n_swa = W) and drops the indexer cache.
+// Only the drafts change (the draft attends the ring with the cache's mask instead of a view of its newest cells), the target
+// verifies every token. Returns W, or 0 when off.
+static uint32_t llama_kopt_draft_ring_window() {
+    static const uint32_t w = [] {
+        const char * e = getenv("LLAMA_KOPT_DRAFT_RING");
+        if (e == nullptr || atoi(e) == 0) {
+            return 0u;
+        }
+        const char * ew = getenv("LLAMA_DRAFT_ATTN_WINDOW");
+        long long v = ew ? atoll(ew) : 0;
+        if (v <= 0) {
+            v = 32768;
+            LLAMA_LOG_WARN("%s: LLAMA_KOPT_DRAFT_RING without LLAMA_DRAFT_ATTN_WINDOW, the draft window is %lld\n", __func__, v);
+        }
+        return (uint32_t) v;
+    }();
+    return w;
+}
+
 llama_memory_i * llama_model::create_memory(const llama_memory_params & params, const llama_cparams & cparams) const {
     if (llm_arch_is_recurrent(arch)) {
         return new llama_memory_recurrent(
@@ -3147,6 +3538,20 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
             };
         }
 
+        // kopt (LLAMA_KOPT_DRAFT_RING): the qwen4exp MTP draft cache as a ring of the draft window + one ubatch with no indexer
+        // cache, see llama_kopt_draft_ring_window
+        uint32_t kv_size_attn = cparams.n_ctx_seq;
+        uint32_t ring_w       = 0;
+        if (arch == LLM_ARCH_QWEN4EXP && params.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
+            ring_w = llama_kopt_draft_ring_window();
+        }
+        if (ring_w > 0) {
+            layers.idx   = nullptr;
+            kv_size_attn = std::min<uint32_t>(cparams.n_ctx_seq, GGML_PAD(ring_w + cparams.n_ubatch, 256));
+            LLAMA_LOG_WARN("%s: experimental: MTP draft cache as a ring of %u cells (window %u + n_ubatch %u), no indexer cache (LLAMA_KOPT_DRAFT_RING)\n",
+                    __func__, kv_size_attn, ring_w, cparams.n_ubatch);
+        }
+
         // sparse attention over a per-token indexer cache, in its own memory type
         return new llama_memory_hybrid_idx(
             /* model             */ *this,
@@ -3154,9 +3559,9 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
             /* attn_type_k       */ params.type_k,
             /* attn_type_v       */ params.type_v,
             /* attn_v_trans      */ !cparams.flash_attn,
-            /* attn_kv_size      */ cparams.n_ctx_seq,
-            /* attn_n_swa        */ hparams.n_swa,
-            /* attn_swa_type     */ hparams.swa_type,
+            /* attn_kv_size      */ kv_size_attn,
+            /* attn_n_swa        */ ring_w > 0 ? ring_w : hparams.n_swa,
+            /* attn_swa_type     */ ring_w > 0 ? LLAMA_SWA_TYPE_STANDARD : hparams.swa_type,
             /* recurrent_type_k  */ GGML_TYPE_F32,
             /* recurrent_type_v  */ GGML_TYPE_F32,
             /* recurrent_kv_size */ std::max((uint32_t) 1, cparams.n_seq_max),

@@ -892,6 +892,13 @@ void llama_context::sched_new(const sched_params & params) {
     // neither is replaced (only a pipeline parallelism fallback replaces a scheduler, and both run without it)
     GGML_ASSERT(!sched || (ctx_children.empty() && !sched_child));
 
+    // experimental: the second scheduler of LLAMA_MTP_TWO_SCHED goes with the one it pairs with
+    sched_alt.reset();
+    sched_alt_owner = nullptr;
+    // and so do the parked schedulers of LLAMA_KOPT_WGRAPH
+    kw_sched.clear();
+    kw_invalidate();
+
     ggml_backend_sched_t sched_next = parent != nullptr
         ? ggml_backend_sched_new_child(parent->sched.get(),
                 backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload)
@@ -1010,10 +1017,28 @@ llama_context * llama_context::sched_shared_parent() const {
     return parent;
 }
 
-void llama_context::sched_sync_family() {
+// LLAMA_KOPT_EARLY_CATCHUP=1: the MTP catch-up is queued while the target's verify still runs (see the server). The
+// child context then orders itself after the target on the device (the target records ev_h_nextn_written after all the work
+// of its last decode, and a reader waits for it on its own stream) instead of waiting for the target on the host.
+static bool llama_kopt_early_catchup() {
+    static const bool on = getenv("LLAMA_KOPT_EARLY_CATCHUP") != nullptr && atoi(getenv("LLAMA_KOPT_EARLY_CATCHUP")) != 0;
+    return on;
+}
+
+void llama_context::sched_sync_family(bool allow_device_wait) {
     llama_context * root = sched_child ? ctx_parent : this;
     if (root != this) {
-        ggml_backend_sched_synchronize(root->sched.get());
+        ggml_backend_t wait_backend = nullptr;
+        if (allow_device_wait && llama_kopt_early_catchup() && root->ev_h_nextn_written && root->ev_h_nextn_written_recorded &&
+                root->kopt_ev_h_decode == root->kopt_n_decode && root->h_nextn_dev_dev != nullptr) {
+            wait_backend = backend_from_dev(root->h_nextn_dev_dev);
+        }
+        if (wait_backend != nullptr) {
+            // our stream runs after everything the root queued in its last decode (it used the shared compute buffers)
+            ggml_backend_event_wait(wait_backend, root->ev_h_nextn_written.get());
+        } else {
+            ggml_backend_sched_synchronize(root->sched.get());
+        }
     }
     for (llama_context * child : root->ctx_children) {
         if (child != this) {
@@ -1024,7 +1049,8 @@ void llama_context::sched_sync_family() {
 
 void llama_context::sched_reserve() {
     // the contexts that share the compute buffers must be done with them, before this context uses or grows them
-    sched_sync_family();
+    // (a reserve can grow the shared buffers: then always on the host)
+    sched_sync_family(!sched_need_reserve);
 
     if (!sched_need_reserve) {
         return;
@@ -1045,7 +1071,7 @@ void llama_context::sched_reserve() {
 
     LLAMA_LOG_DEBUG("%s: max_nodes = %zu\n", __func__, max_nodes);
 
-    gf_res_prev_active = nullptr;
+    gf_res_prev_active = nullptr; sched_alt_owner = nullptr;
 
     gf_res_reserve->set_max_nodes(max_nodes);
     gf_res_reserve->reset();
@@ -1053,6 +1079,10 @@ void llama_context::sched_reserve() {
         res->set_max_nodes(max_nodes);
         res->reset();
     }
+    for (auto & slot : kw_res) {
+        slot.res->set_max_nodes(max_nodes);
+    }
+    kw_invalidate();
 
     // with the MoE cache only the first reserve creates the scheduler (no pipeline parallelism), the later ones reuse it
     const bool sched_created = !sched;
@@ -1344,7 +1374,8 @@ bool llama_context::memory_update(bool optimize) {
         for (auto & res : gf_res_prev) {
             res->reset();
         }
-        gf_res_prev_active = nullptr;
+        gf_res_prev_active = nullptr; sched_alt_owner = nullptr;
+        kw_invalidate();
 
         // the memory update graphs use the compute buffer without the MoE cache banks
         if (moe_cache) {
@@ -2160,25 +2191,133 @@ bool llama_context::set_adapter_cvec(
 }
 
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
+    kopt_n_decode++; // any graph since the last ev_h_nextn_written record makes that event stale for the children
+
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
         return nullptr;
     }
 
-    auto * res = get_gf_res_prev();
+    // LLAMA_KOPT_WGRAPH=N: a graph per ubatch width (up to 16 tokens) and output flag, N of them allocated at once
+    static const int kw_n = [] {
+        const char * env = getenv("LLAMA_KOPT_WGRAPH");
+        return env != nullptr ? std::max(0, atoi(env)) : 0;
+    }();
+    const bool kw_on = kw_n > 0 && !graph_reuse_disable;
+
+    auto * res = kw_on ? kw_get_res(ubatch.n_tokens <= 16 ? 2*ubatch.n_tokens + (n_outputs > 0 ? 1 : 0) : 1) : get_gf_res_prev();
     auto * gf  = res->get_gf();
 
     // the new graph parameters
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
     const auto gparams = graph_params(res, ubatch, mctx, gtype);
 
+    // experimental: LLAMA_GRAPH_TIMING=1 prints the rebuild cost split per context every 400 ubatches
+    static const bool gt_on = getenv("LLAMA_GRAPH_TIMING") != nullptr;
+    const int64_t gt_t0 = gt_on ? ggml_time_us() : 0;
+    int64_t gt_t1 = gt_t0, gt_t2 = gt_t0;
+    bool gt_rebuild = false;
+
+    static const bool two_sched_env = getenv("LLAMA_MTP_TWO_SCHED") != nullptr && atoi(getenv("LLAMA_MTP_TWO_SCHED")) != 0;
+    const bool two_sched = !kw_on && two_sched_env && !graph_reuse_disable && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP;
+
+    const int kw_j = kw_on ? kw_find_sched(res) : -1;
+    if (kw_on) {
+        kw_stat[0]++;
+    }
+
     // the graph is no longer allocated if a context that shares the compute buffers reallocated them
     if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams) && ggml_backend_sched_can_reuse(sched.get())) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
         n_reused++;
+        if (kw_on) {
+            kw_stat[1]++;
+        }
+    } else if (two_sched && sched_alt && sched_alt_owner == res && res->can_reuse(gparams) && ggml_backend_sched_can_reuse(sched_alt.get())) {
+        // the graph of this slot is still allocated in the second scheduler: swap and reuse it
+        std::swap(sched, sched_alt);
+        std::swap(gf_res_prev_active, sched_alt_owner);
+
+        n_reused++;
+    } else if (kw_j >= 0 && res->can_reuse(gparams) && ggml_backend_sched_can_reuse(kw_sched[kw_j].first.get())) {
+        // the graph of this width is still allocated in a parked scheduler: park the active one there and reuse it
+        std::swap(sched, kw_sched[kw_j].first);
+        std::swap(gf_res_prev_active, kw_sched[kw_j].second);
+
+        n_reused++;
+        kw_stat[2]++;
     } else {
+        gt_rebuild = true;
+        if (kw_on) {
+            kw_stat[3]++;
+        }
+        if (kw_on && gf_res_prev_active != nullptr && gf_res_prev_active != res) {
+            // keep the active graph allocated: build this one in the scheduler that held it, a free or new one,
+            // or the one whose graph was used least recently
+            int j = kw_j;
+            for (size_t k = 0; j < 0 && k < kw_sched.size(); ++k) {
+                if (kw_sched[k].second == nullptr) {
+                    j = (int) k;
+                }
+            }
+            if (j < 0 && (int) kw_sched.size() + 1 < kw_n) {
+                ggml_backend_sched_t s_new = ggml_backend_sched_new_child(sched.get(), backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(),
+                        sched_params_cur.max_nodes, sched_params_cur.parallel, sched_params_cur.op_offload);
+                ggml_backend_sched_set_copy_callback(s_new, sched_copy_experts, this);
+                ggml_backend_sched_set_realloc_callback(s_new, sched_graph_realloc, this);
+                kw_sched.emplace_back(ggml_backend_sched_ptr(s_new), nullptr);
+                j = (int) kw_sched.size() - 1;
+                if (kw_sched.size() == 1) {
+                    LLAMA_LOG_WARN("%s: experimental: one graph per ubatch width (LLAMA_KOPT_WGRAPH=%d, schedulers share the compute buffers)\n", __func__, kw_n);
+                }
+            }
+            if (j < 0) {
+                uint64_t oldest = UINT64_MAX;
+                for (size_t k = 0; k < kw_sched.size(); ++k) {
+                    uint64_t lu = 0;
+                    for (const auto & slot : kw_res) {
+                        if (slot.res.get() == kw_sched[k].second) {
+                            lu = slot.last_use;
+                        }
+                    }
+                    if (lu < oldest) {
+                        oldest = lu;
+                        j = (int) k;
+                    }
+                }
+            }
+            if (j >= 0) {
+                std::swap(sched, kw_sched[j].first);
+                std::swap(gf_res_prev_active, kw_sched[j].second);
+            }
+        }
+        if (kw_on) {
+            // this graph is built in `sched` now: no parked scheduler holds it
+            for (auto & ps : kw_sched) {
+                if (ps.second == res) {
+                    ps.second = nullptr;
+                }
+            }
+        }
+        if (two_sched && gf_res_prev_active != nullptr && gf_res_prev_active != res) {
+            // keep the other slot's graph allocated where it is, build this one in the other scheduler
+            if (!sched_alt) {
+                // a child context's second scheduler also allocates in the parent's compute buffers (no extra memory)
+                sched_alt.reset(sched_child
+                        ? ggml_backend_sched_new_child(ctx_parent->sched.get(), backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(),
+                            sched_params_cur.max_nodes, sched_params_cur.parallel, sched_params_cur.op_offload)
+                        : ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(),
+                            sched_params_cur.max_nodes, sched_params_cur.parallel, sched_params_cur.op_offload));
+                ggml_backend_sched_set_copy_callback(sched_alt.get(), sched_copy_experts, this);
+                ggml_backend_sched_set_realloc_callback(sched_alt.get(), sched_graph_realloc, this);
+                LLAMA_LOG_WARN("%s: experimental: second scheduler for this MTP draft context (LLAMA_MTP_TWO_SCHED, %s)\n", __func__,
+                        sched_child ? "child of the parent's compute buffers" : "own compute buffers");
+            }
+            std::swap(sched, sched_alt);
+            std::swap(gf_res_prev_active, sched_alt_owner);
+        }
         gf_res_prev_active = nullptr;
         res->reset();
 
@@ -2193,6 +2332,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             LLAMA_LOG_ERROR("%s: failed to build graph: %s\n", __func__, err.what());
             gf = nullptr;
         }
+        gt_t1 = gt_on ? ggml_time_us() : 0;
 
         //LLAMA_LOG_INFO("graph build time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
 
@@ -2211,9 +2351,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             ret = GGML_STATUS_ALLOC_FAILED;
             return nullptr;
         }
+        gt_t2 = gt_on ? ggml_time_us() : 0;
 
         gf_res_prev_active = res;
     }
+    const int64_t gt_t3 = gt_on ? ggml_time_us() : 0;
 
     // set the input data for the input tensors
     {
@@ -2229,6 +2371,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
 
+    const int64_t gt_t4 = gt_on ? ggml_time_us() : 0;
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
@@ -2236,9 +2379,103 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         return nullptr;
     }
 
+    if (gt_on) {
+        const int64_t gt_t5 = ggml_time_us();
+        gt_stat[0] += 1;
+        if (gt_rebuild) {
+            gt_stat[1] += 1;
+            gt_stat[2] += gt_t1 - gt_t0;
+            gt_stat[3] += gt_t2 - gt_t1;
+        } else {
+            gt_stat[4] += gt_t3 - gt_t0;
+        }
+        gt_stat[5] += gt_t4 - gt_t3;
+        gt_stat[6] += gt_t5 - gt_t4;
+        if (ubatch.n_tokens >= 64) {
+            // prefill ubatches: one line each (build and alloc only when rebuilt)
+            LLAMA_LOG_WARN("graph timing ctx %p ubatch %u tokens: %s build %.3f + alloc %.3f ms, set_inputs %.3f ms, compute call %.3f ms\n",
+                    (void *) this, ubatch.n_tokens, gt_rebuild ? "rebuild" : "reuse", (gt_t1 - gt_t0) / 1000.0, (gt_t2 - gt_t1) / 1000.0,
+                    (gt_t4 - gt_t3) / 1000.0, (gt_t5 - gt_t4) / 1000.0);
+        }
+        if (gt_stat[0] == 400) {
+            const double nr = std::max<int64_t>(1, gt_stat[1]), nu = std::max<int64_t>(1, gt_stat[0] - gt_stat[1]);
+            LLAMA_LOG_WARN("graph timing ctx %p over 400 ubatches: %lld rebuilds, build %.3f + alloc %.3f ms each; reuse check %.3f ms; "
+                    "set_inputs %.3f ms, compute call %.3f ms per ubatch\n", (void *) this, (long long) gt_stat[1],
+                    gt_stat[2] / 1000.0 / nr, gt_stat[3] / 1000.0 / nr, gt_stat[4] / 1000.0 / nu,
+                    gt_stat[5] / 1000.0 / 400, gt_stat[6] / 1000.0 / 400);
+            for (auto & v : gt_stat) { v = 0; }
+        }
+    }
+
+    if (kw_on && kw_stat[0] >= 500) {
+        static const bool kw_log = getenv("LLAMA_KOPT_WGRAPH_LOG") != nullptr;
+        if (kw_log) {
+            LLAMA_LOG_WARN("%s: wgraph ctx %p over %lld ubatches: reused in place %lld, from a parked scheduler %lld, rebuilt %lld (%zu schedulers, %zu graphs)\n",
+                    __func__, (void *) this, (long long) kw_stat[0], (long long) kw_stat[1], (long long) kw_stat[2], (long long) kw_stat[3],
+                    kw_sched.size() + 1, kw_res.size());
+        }
+        for (auto & v : kw_stat) { v = 0; }
+    }
+
     ret = GGML_STATUS_SUCCESS;
 
     return res;
+}
+
+// LLAMA_KOPT_WGRAPH: the graph result of a ubatch key, the least recently used one is replaced when there are 32
+llm_graph_result * llama_context::kw_get_res(uint32_t key) {
+    kw_slot * slot = nullptr;
+    for (auto & s : kw_res) {
+        if (s.key == key) {
+            slot = &s;
+            break;
+        }
+    }
+    if (slot == nullptr) {
+        if (kw_res.size() < 32) {
+            kw_res.emplace_back();
+            slot = &kw_res.back();
+            slot->res = std::make_unique<llm_graph_result>(graph_max_nodes());
+        } else {
+            for (auto & s : kw_res) {
+                if (slot == nullptr || s.last_use < slot->last_use) {
+                    slot = &s;
+                }
+            }
+            // its graph is gone wherever it was allocated
+            if (gf_res_prev_active == slot->res.get()) {
+                gf_res_prev_active = nullptr;
+            }
+            for (auto & ps : kw_sched) {
+                if (ps.second == slot->res.get()) {
+                    ps.second = nullptr;
+                }
+            }
+            slot->res->reset();
+        }
+        slot->key = key;
+    }
+    slot->last_use = ++kw_tick;
+    return slot->res.get();
+}
+
+int llama_context::kw_find_sched(const llm_graph_result * res) const {
+    for (size_t k = 0; k < kw_sched.size(); ++k) {
+        if (kw_sched[k].second == res) {
+            return (int) k;
+        }
+    }
+    return -1;
+}
+
+// every graph must be rebuilt: the parked schedulers hold no graph
+void llama_context::kw_invalidate() {
+    for (auto & ps : kw_sched) {
+        ps.second = nullptr;
+    }
+    for (auto & slot : kw_res) {
+        slot.res->reset();
+    }
 }
 
 int llama_context::encode(const llama_batch_ext & batch_inp) {
@@ -2651,8 +2888,35 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     llama_memory_context_ptr mctx;
 
+    // experimental: LLAMA_UBATCH_MASK_CAP, keep the f16 [n_kv, n_ubatch] attention mask under the
+    // device buffer limit (beyond it attention falls back to the CPU); whole LLAMA_UBATCH_ALIGN pieces only
+    uint32_t n_ubatch_dec = cparams.n_ubatch;
+    {
+        static const char * cap_env = getenv("LLAMA_UBATCH_MASK_CAP");
+        static const int64_t cap_bytes = cap_env ? (atoll(cap_env) > 1 ? atoll(cap_env) : (int64_t) 4227858432) : 0; // 4 GiB - 64 MiB
+        static uint32_t last_cap = 0;
+        if (cap_bytes > 0) {
+            llama_pos pmax = -1;
+            for (uint32_t s = 0; s < cparams.n_seq_max; ++s) {
+                pmax = std::max(pmax, balloc->seq_pos_max((llama_seq_id) s));
+            }
+            static const int64_t align = getenv("LLAMA_UBATCH_ALIGN") && atoi(getenv("LLAMA_UBATCH_ALIGN")) > 0 ? atoi(getenv("LLAMA_UBATCH_ALIGN")) : 512;
+            const int64_t n_kv_est = GGML_PAD((int64_t) pmax + 1, 256) + 256;
+            int64_t ub_max = cap_bytes / (2 * n_kv_est);
+            ub_max = std::max<int64_t>((ub_max / align) * align, align);
+            if (ub_max < (int64_t) n_ubatch_dec) {
+                n_ubatch_dec = (uint32_t) ub_max;
+            }
+            if (n_ubatch_dec != last_cap && n_ubatch_dec != cparams.n_ubatch) {
+                LLAMA_LOG_WARN("%s: LLAMA_UBATCH_MASK_CAP: ubatch %u at positions up to %d (mask under %lld bytes)\n",
+                        __func__, n_ubatch_dec, (int) pmax, (long long) cap_bytes);
+            }
+            last_cap = n_ubatch_dec;
+        }
+    }
+
     while (true) {
-        mctx = memory->init_batch(*balloc, cparams.n_ubatch, embd_all);
+        mctx = memory->init_batch(*balloc, n_ubatch_dec, embd_all);
         if (!mctx) {
             return -2;
         }
@@ -2732,7 +2996,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     if (state_src) {
         state_backend = backend_from_dev(state_src->h_nextn_dev_dev);
         if (state_src->ev_h_nextn_written_recorded) {
-            ggml_backend_event_synchronize(state_src->ev_h_nextn_written.get());
+            if (llama_kopt_early_catchup() && state_backend != nullptr) {
+                // LLAMA_KOPT_EARLY_CATCHUP: wait for the rows on our stream, the host goes on queueing
+                ggml_backend_event_wait(state_backend, state_src->ev_h_nextn_written.get());
+            } else {
+                ggml_backend_event_synchronize(state_src->ev_h_nextn_written.get());
+            }
         } else {
             state_src->synchronize();
         }
@@ -2939,6 +3208,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     if (write_h_nextn) {
         ggml_backend_event_record(ev_h_nextn_written.get(), h_nextn_backend);
         ev_h_nextn_written_recorded = true;
+        kopt_ev_h_decode = kopt_n_decode;
     }
     if (state_src) {
         if (state_backend) {
@@ -3414,7 +3684,8 @@ ggml_cgraph * llama_context::graph_reserve(
     for (auto & res : gf_res_prev) {
         res->reset();
     }
-    gf_res_prev_active = nullptr;
+    gf_res_prev_active = nullptr; sched_alt_owner = nullptr;
+    kw_invalidate();
 
     // store the n_outputs as it is, and restore it afterwards
     // TODO: not sure if needed, might simplify in the future by removing this
@@ -4807,7 +5078,8 @@ void llama_context::opt_epoch_iter(
             const auto gparams = graph_params(res, ubatch, mctx.get(), ctx_type_to_graph_type(cparams.ctx_type));
 
             // the optimizer graph is allocated outside sched, so the next decode must rebuild
-            gf_res_prev_active = nullptr;
+            gf_res_prev_active = nullptr; sched_alt_owner = nullptr;
+            kw_invalidate();
             res->reset();
 
             auto * gf = model.build_graph(gparams);

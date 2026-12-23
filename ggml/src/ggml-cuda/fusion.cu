@@ -1,6 +1,7 @@
 #include "common-arch.cuh"
 #include "common-context.cuh"
 #include "fusion.cuh"
+#include "kopt-fuse.cuh"
 #include "graph.cuh"
 #include "binbcast.cuh"
 #include "dsv4-hc.cuh"
@@ -2178,6 +2179,11 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         return n;
     }
 
+    // kopt: opt-in elementwise fusions (GGML_CUDA_KOPT_HCSILU / GNORM / SHGATE), off by default
+    if (int n = ggml_cuda_kopt_try_fuse(cuda_ctx, cgraph, i)) {
+        return n;
+    }
+
     ggml_tensor * node = cgraph->nodes[i];
 
     if (node->op == GGML_OP_GET_ROWS) {
@@ -2589,6 +2595,13 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 fused_node_count  = 3;
                 break;
             }
+
+            // GGML_CUDA_KOPT_SHGLU: where both MUL_MATs would run as few-row MMQ (no stock fusion there)
+            if (op == GGML_OP_MUL_MAT && ggml_cuda_kopt_mmq_few_glu(*cuda_ctx, gate, up, glu, false)) {
+                fused_mul_mat_vec = true;
+                fused_node_count  = 3;
+                break;
+            }
         }
     }
 
@@ -2809,7 +2822,8 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
             ggml_tensor * gate = glu->src[0];
             ggml_tensor * up   = glu->src[1];
             const bool ok = (gate == cgraph->nodes[i] && up == cgraph->nodes[i + 1]) || (gate == cgraph->nodes[i + 1] && up == cgraph->nodes[i]);
-            if (ok && ggml_cuda_mul_mat_q_fusion_matches(up, gate, glu, cuda_ctx->device)) {
+            if (ok && (ggml_cuda_mul_mat_q_fusion_matches(up, gate, glu, cuda_ctx->device) ||
+                       ggml_cuda_kopt_mmq_few_glu(*cuda_ctx, gate, up, glu, true))) {
                 add_alloc_deps(i, i + 2);
                 i += 2;
                 continue;
@@ -2895,6 +2909,8 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
             }
         }
     }
+    // kopt: opt-in elementwise fusions (GGML_CUDA_KOPT_HCSILU / GNORM / SHGATE)
+    ggml_cuda_kopt_add_alloc_deps(cgraph, params);
 }
 
 // [TAG_CONVERT_SCRATCH]

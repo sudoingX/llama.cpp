@@ -3,6 +3,7 @@
 #include "common-reduce.cuh"
 #include "top-k-mask.cuh"
 #include "convert.cuh"
+#include "kopt-qsa.cuh"
 
 #define CUDA_TOP_K_MASK_BLOCK_SIZE 512
 
@@ -220,15 +221,17 @@ static __global__ void top_k_rows_grouped_kernel(
         const int64_t sk0, const int64_t sk1, const int64_t sk2, const int64_t sk3,
         const int64_t ss0, const int64_t ss1, const int64_t ss2, const int64_t ss3,
         const int64_t sb0, const int64_t sb1,
-        const int64_t se0, const int64_t se1, const int64_t se2, const int64_t se3) {
+        const int64_t se0, const int64_t se1, const int64_t se2, const int64_t se3,
+        const int64_t ig0) {
     ggml_cuda_pdl_lc();
 
-    const int64_t ig = blockIdx.x;
+    // kopt: a launch covers the groups ig0.. (stock: one launch, ig0 0), each block marks into its own slot
+    const int64_t ig = ig0 + blockIdx.x;
     const int64_t g  = ig % n_grp1;
     const int64_t i2 = (ig / n_grp1) % ne2;
     const int64_t i3 = ig / (n_grp1*ne2);
 
-    uint32_t * rows_of = rows_of_all + ig*n_pick;
+    uint32_t * rows_of = rows_of_all + (int64_t) blockIdx.x*n_pick;
 
     // the list stores the cell once, the mask stores each row's visibility of it
     auto emit = [&](const int64_t e, int32_t c, const uint32_t rows) {
@@ -313,7 +316,7 @@ static __global__ void top_k_rows_grouped_kernel(
 }
 
 template <typename T>
-static void top_k_rows_grouped_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+static void top_k_rows_grouped_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const bool stock = false) {
     const ggml_tensor * top_k  = dst->src[0];
     const ggml_tensor * score  = dst->src[1];
     const ggml_tensor * blocks = dst->src[2];
@@ -329,28 +332,38 @@ static void top_k_rows_grouped_cuda(ggml_backend_cuda_context & ctx, ggml_tensor
     GGML_ASSERT(dst->nb[0] == sizeof(T));
     GGML_ASSERT(n_groups <= INT_MAX);
 
-    ggml_cuda_pool_alloc<uint32_t> rows_of(ctx.pool(), n_groups*n_pick);
+    // kopt: GGML_CUDA_KOPT_TOPK_CHUNK_MIB bounds the marks (n_pick words per group) by launching the groups
+    // in chunks that share one scratch; the launches of a stream run in order, and every block zeroes its slot first
+    int64_t n_chunk = n_groups;
+    if (const size_t cap = stock ? 0 : ggml_cuda_kopt_topk_chunk_bytes(); cap > 0 && n_pick > 0) {
+        n_chunk = std::max<int64_t>(1, std::min<int64_t>(n_groups, (int64_t) (cap / ((size_t) n_pick*sizeof(uint32_t)))));
+    }
+
+    ggml_cuda_pool_alloc<uint32_t> rows_of(ctx.pool(), n_chunk*n_pick);
 
     const size_t si = sizeof(int32_t);
     const size_t sf = sizeof(float);
 
-    const dim3 block_dims(CUDA_TOP_K_MASK_BLOCK_SIZE, 1, 1);
-    const dim3 grid_dims(n_groups, 1, 1);
-    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream());
+    for (int64_t ig0 = 0; ig0 < n_groups; ig0 += n_chunk) {
+        const dim3 block_dims(CUDA_TOP_K_MASK_BLOCK_SIZE, 1, 1);
+        const dim3 grid_dims(std::min(n_chunk, n_groups - ig0), 1, 1);
+        const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream());
 
-    ggml_cuda_kernel_launch(top_k_rows_grouped_kernel<T, CUDA_TOP_K_MASK_BLOCK_SIZE>, launch_params,
-            (const int32_t *) top_k->data,
-            score  ? (const float   *) score->data  : nullptr,
-            blocks ? (const int32_t *) blocks->data : nullptr,
-            extra  ? (const int32_t *) extra->data  : nullptr,
-            (T *) dst->data, rows_of.get(),
-            n_res, top_k->ne[1], n_grp1, top_k->ne[2], n_kv, n_group,
-            top_k->ne[0], n_pick, blocks ? blocks->ne[0] : 1, extra ? extra->ne[0] : 0,
-            dst->nb[1]/sizeof(T), dst->nb[2]/sizeof(T), dst->nb[3]/sizeof(T),
-            top_k->nb[0]/si, top_k->nb[1]/si, top_k->nb[2]/si, top_k->nb[3]/si,
-            score  ? score->nb[0]/sf  : 0, score ? score->nb[1]/sf : 0, score ? score->nb[2]/sf : 0, score ? score->nb[3]/sf : 0,
-            blocks ? blocks->nb[0]/si : 0, blocks ? blocks->nb[1]/si : 0,
-            extra  ? extra->nb[0]/si  : 0, extra ? extra->nb[1]/si : 0, extra ? extra->nb[2]/si : 0, extra ? extra->nb[3]/si : 0);
+        ggml_cuda_kernel_launch(top_k_rows_grouped_kernel<T, CUDA_TOP_K_MASK_BLOCK_SIZE>, launch_params,
+                (const int32_t *) top_k->data,
+                score  ? (const float   *) score->data  : nullptr,
+                blocks ? (const int32_t *) blocks->data : nullptr,
+                extra  ? (const int32_t *) extra->data  : nullptr,
+                (T *) dst->data, rows_of.get(),
+                n_res, top_k->ne[1], n_grp1, top_k->ne[2], n_kv, n_group,
+                top_k->ne[0], n_pick, blocks ? blocks->ne[0] : 1, extra ? extra->ne[0] : 0,
+                dst->nb[1]/sizeof(T), dst->nb[2]/sizeof(T), dst->nb[3]/sizeof(T),
+                top_k->nb[0]/si, top_k->nb[1]/si, top_k->nb[2]/si, top_k->nb[3]/si,
+                score  ? score->nb[0]/sf  : 0, score ? score->nb[1]/sf : 0, score ? score->nb[2]/sf : 0, score ? score->nb[3]/sf : 0,
+                blocks ? blocks->nb[0]/si : 0, blocks ? blocks->nb[1]/si : 0,
+                extra  ? extra->nb[0]/si  : 0, extra ? extra->nb[1]/si : 0, extra ? extra->nb[2]/si : 0, extra ? extra->nb[3]/si : 0,
+                ig0);
+    }
 }
 
 template <typename T>
@@ -398,7 +411,49 @@ static void top_k_rows_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
             extra  ? extra->nb[0]/si  : 0, extra ? extra->nb[1]/si : 0, extra ? extra->nb[2]/si : 0, extra ? extra->nb[3]/si : 0);
 }
 
+static void top_k_rows_stock(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+
+// kopt check: the grouped lists as one launch over all groups (the stock scratch size)
+static void kopt_topk_rows_grouped_uncapped(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    switch (dst->type) {
+        case GGML_TYPE_I32: top_k_rows_grouped_cuda<int32_t>(ctx, dst, true); break;
+        case GGML_TYPE_F16: top_k_rows_grouped_cuda<half>(ctx, dst, true);    break;
+        case GGML_TYPE_F32: top_k_rows_grouped_cuda<float>(ctx, dst, true);   break;
+        default:            GGML_ABORT("unsupported type");
+    }
+}
+
 void ggml_cuda_op_top_k_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    // kopt: with GGML_CUDA_KOPT_QSA_CHECK and the chunk cap, the grouped path also runs as one launch over all
+    // groups (stock) into a scratch copy that is compared bitwise
+    if (ggml_cuda_kopt_qsa_check() && ggml_cuda_kopt_topk_chunk_bytes() > 0 && ggml_is_contiguous(dst) &&
+            ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 1) > 1) {
+        top_k_rows_stock(ctx, dst);
+        ggml_cuda_pool_alloc<char> ref(ctx.pool(), ggml_nbytes(dst));
+        void * data = dst->data;
+        dst->data = ref.get();
+        kopt_topk_rows_grouped_uncapped(ctx, dst);
+        dst->data = data;
+        ggml_cuda_kopt_check_bits(ctx.stream(), dst->data, ref.get(), ggml_nbytes(dst), "rows_chunk");
+        return;
+    }
+    // kopt: GGML_CUDA_KOPT_ROWS (off by default); with GGML_CUDA_KOPT_QSA_CHECK the stock kernel also runs,
+    // into a scratch copy that is compared bitwise
+    if (ggml_cuda_kopt_top_k_rows(ctx, dst)) {
+        if (ggml_cuda_kopt_qsa_check() && ggml_is_contiguous(dst)) {
+            ggml_cuda_pool_alloc<char> ref(ctx.pool(), ggml_nbytes(dst));
+            void * data = dst->data;
+            dst->data = ref.get();
+            top_k_rows_stock(ctx, dst);
+            dst->data = data;
+            ggml_cuda_kopt_check_bits(ctx.stream(), dst->data, ref.get(), ggml_nbytes(dst), "rows");
+        }
+        return;
+    }
+    top_k_rows_stock(ctx, dst);
+}
+
+static void top_k_rows_stock(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     switch (dst->type) {
         case GGML_TYPE_I32:
             top_k_rows_cuda<int32_t>(ctx, dst);

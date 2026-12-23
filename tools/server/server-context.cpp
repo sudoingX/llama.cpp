@@ -47,6 +47,18 @@
 
 constexpr int HTTP_POLLING_SECONDS = 1;
 
+// LLAMA_KOPT_NOYIELD=1: the generation loop's drafting, decode and speculative catch-up run on this thread without
+// handing the task queue to the worker thread. Every yield ends with a handshake with the worker (two thread wake-ups)
+// while the GPU waits for the next launch; the queue is still served between two update_slots calls.
+static void kopt_yield(server_queue & q, std::function<void()> && work) {
+    static const bool no_yield = getenv("LLAMA_KOPT_NOYIELD") != nullptr && atoi(getenv("LLAMA_KOPT_NOYIELD")) != 0;
+    if (no_yield) {
+        work();
+    } else {
+        q.yield_to_queue(std::move(work));
+    }
+}
+
 static common_speculative_output_limits server_output_limits(const common_params & params) {
     if (!params.mmproj.path.empty()) {
         const auto mcaps = mtmd_get_cap_from_file(params.mmproj.path.c_str());
@@ -655,7 +667,11 @@ struct server_slot {
         //       also, need to leave space for 1 extra token to allow context shifts
         int n_draft_max = n_ctx - prompt.n_tokens() - 2;
 
-        if (n_remaining() > 0) {
+        // LLAMA_KOPT_DRAFT_END_FULL=1: no cut to the tokens left near the end of a request, so the last verifies keep
+        // their width and their graphs (each narrower batch is a llama rebuild + an eager CUDA run); process_token stops at the
+        // limit and drops the accepted tokens past it
+        static const bool kopt_end_full = getenv("LLAMA_KOPT_DRAFT_END_FULL") != nullptr && atoi(getenv("LLAMA_KOPT_DRAFT_END_FULL")) != 0;
+        if (n_remaining() > 0 && !kopt_end_full) {
             n_draft_max = std::min(n_draft_max, n_remaining() - 1);
         }
 
@@ -3768,9 +3784,21 @@ private:
         }
     };
 #else
+    // experimental: times only with LLAMA_SRV_TIMING=1
     struct scoped_timer {
-        scoped_timer(int64_t &, int64_t &) {}
-        ~scoped_timer() {}
+        int64_t & t;
+        int64_t & n;
+        int64_t t_start;
+        scoped_timer(int64_t & t_, int64_t & n_) : t(t_), n(n_) {
+            static const bool on = getenv("LLAMA_SRV_TIMING") != nullptr;
+            t_start = on ? ggml_time_us() : 0;
+        }
+        ~scoped_timer() {
+            if (t_start != 0) {
+                t += ggml_time_us() - t_start;
+                n++;
+            }
+        }
     };
 #endif
 
@@ -3837,6 +3865,31 @@ private:
     }
 
     void update_slots() {
+        // experimental: LLAMA_SRV_TIMING=1 splits the generation loop every 200 update_slots calls:
+        // pre_decode (drafting included), decode (synchronized), post_decode (accept, detokenize, send), and the gap
+        // between two calls (the task queue)
+        static const bool srv_tm = getenv("LLAMA_SRV_TIMING") != nullptr;
+        static int64_t srv_t_end = 0, srv_gap = 0, srv_n = 0, srv_pre0 = 0, srv_dec0 = 0, srv_post0 = 0, srv_tot = 0;
+        const int64_t srv_t0 = srv_tm ? ggml_time_us() : 0;
+        if (srv_tm && srv_t_end > 0) {
+            srv_gap += srv_t0 - srv_t_end;
+        }
+        struct srv_guard {
+            bool on; int64_t t0; int64_t & t_end; int64_t & tot; int64_t & n; int64_t & gap;
+            int64_t & pre0; int64_t & dec0; int64_t & post0;
+            const int64_t & t_pre; const int64_t & t_dec; const int64_t & t_post;
+            ~srv_guard() {
+                if (!on) { return; }
+                t_end = ggml_time_us();
+                tot += t_end - t0;
+                if (++n == 200) {
+                    LOG_WRN("srv timing over 200 update_slots (ms each): total %.3f = pre_decode %.3f + decode %.3f + post_decode %.3f; gap between calls %.3f\n",
+                            tot / 200000.0, (t_pre - pre0) / 200000.0, (t_dec - dec0) / 200000.0, (t_post - post0) / 200000.0, gap / 199000.0);
+                    n = 0; tot = 0; gap = 0; t_end = 0;
+                    pre0 = t_pre; dec0 = t_dec; post0 = t_post;
+                }
+            }
+        } srv_g { srv_tm, srv_t0, srv_t_end, srv_tot, srv_n, srv_gap, srv_pre0, srv_dec0, srv_post0, t_pre_decode, t_decode, t_post_decode };
 #ifdef DEBUG_TIMINGS
         static int64_t t_prev = 0;
         int64_t t_start = ggml_time_us();
@@ -3938,6 +3991,10 @@ private:
                 bool ok = decode(n_batch, off);
 #ifdef DEBUG_TIMINGS
                 llama_synchronize(ctx_tgt);
+#else
+                if (srv_tm) {
+                    llama_synchronize(ctx_tgt);
+                }
 #endif
 
                 if (ok) {
@@ -4203,7 +4260,18 @@ private:
                             slot.spec_ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                         }
 
-                        slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
+                        // experimental: LLAMA_SPEC_PROMPT_SKIP=1, when the MTP drafter is the only drafter,
+                        // skips this copy of the whole prompt on every round (a 4 MB vector and a 1M-step loop at 1M
+                        // tokens, on the critical path between the verify and the drafts); the MTP drafter never reads it
+                        static const bool spec_prompt_skip = getenv("LLAMA_SPEC_PROMPT_SKIP") != nullptr &&
+                                atoi(getenv("LLAMA_SPEC_PROMPT_SKIP")) != 0 &&
+                                std::all_of(params_base.speculative.types.begin(), params_base.speculative.types.end(),
+                                    [](common_speculative_type t) {
+                                        return t == COMMON_SPECULATIVE_TYPE_NONE || t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP;
+                                    });
+                        if (!spec_prompt_skip) {
+                            slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
+                        }
 
                         const bool spec_reject = slot.use_spec_rejection();
 
@@ -4227,7 +4295,7 @@ private:
 
         // generate the actual drafts (if any)
         if (!drafting.empty()) {
-            queue_tasks.yield_to_queue([&]() {
+            kopt_yield(queue_tasks, [&]() {
                 common_speculative_draft(spec.get());
             });
         }
@@ -4288,6 +4356,16 @@ private:
         // process in chunks of params.n_batch
         int32_t n_batch  = llama_n_batch(ctx_tgt);
         int32_t n_ubatch = llama_n_ubatch(ctx_tgt);
+
+        // experimental: with LLAMA_UBATCH_ALIGN=A the prompt checkpoints go where an -ub A run puts them,
+        // so the batches, and the ubatches the aligned split cuts from them, end on the same tokens
+        int32_t n_ubatch_ckpt = n_ubatch;
+        {
+            static const int32_t ub_align = getenv("LLAMA_UBATCH_ALIGN") ? atoi(getenv("LLAMA_UBATCH_ALIGN")) : 0;
+            if (ub_align > 0 && n_ubatch > ub_align && n_ubatch % ub_align == 0) {
+                n_ubatch_ckpt = ub_align;
+            }
+        }
 
         auto & alora_scale       = batch.alora_scale;
         auto & alora_disabled_id = batch.alora_disabled_id;
@@ -4843,7 +4921,7 @@ private:
                         //  - 4
                         // ref: https://github.com/ggml-org/llama.cpp/pull/20288
                         if (do_checkpoint) {
-                            static const int checkpoint_offsets[] = {4 + n_ubatch, 4};
+                            static const int checkpoint_offsets[] = {4 + n_ubatch_ckpt, 4};
 
                             bool should_break = false;
                             for (int offset : checkpoint_offsets) {
@@ -4864,7 +4942,7 @@ private:
 
                     const auto n_tokens_start = slot.prompt.n_tokens() - n_tokens_cur;
 
-                    const bool near_prompt_end = slot.task->n_tokens() < slot.prompt.n_tokens() + n_ubatch;
+                    const bool near_prompt_end = slot.task->n_tokens() < slot.prompt.n_tokens() + n_ubatch_ckpt;
 
                     const bool is_user_start = spans.is_user_start(n_tokens_start);
                     const bool is_last_user_message = n_tokens_start == last_user_pos;
@@ -5095,9 +5173,19 @@ private:
 
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
+        // LLAMA_KOPT_EARLY_CATCHUP=1: queue the drafter's catch-up of a generation batch before waiting for it: the
+        // catch-up reads the batch tokens and the target's h rows on the device (not the sampled tokens), and the drafter
+        // context orders itself after the target on the device (llama-context.cpp), so the GPU runs it right behind the verify
+        static const bool kopt_early = getenv("LLAMA_KOPT_EARLY_CATCHUP") != nullptr && atoi(getenv("LLAMA_KOPT_EARLY_CATCHUP")) != 0;
+        bool spec_done = false;
+        bool spec_ok   = true;
         int ret = 0;
-        queue_tasks.yield_to_queue([&]() {
+        kopt_yield(queue_tasks, [&]() {
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+            if (ret == 0 && spec && kopt_early && batch.view.size() <= 16) {
+                spec_ok   = common_speculative_process(spec.get(), batch.view);
+                spec_done = true;
+            }
             if (ret == 0 && has_output) {
                 llama_synchronize(ctx_tgt);
             }
@@ -5172,10 +5260,12 @@ private:
         //       for now, always re-evaluate for simplicity
         //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
         if (spec) {
-            bool ok = true;
-            queue_tasks.yield_to_queue([&]() {
-                ok = common_speculative_process(spec.get(), batch.view);
-            });
+            bool ok = spec_ok;
+            if (!spec_done) {
+                kopt_yield(queue_tasks, [&]() {
+                    ok = common_speculative_process(spec.get(), batch.view);
+                });
+            }
 
             if (!ok) {
                 SRV_ERR("%s", "failed to process speculative batch\n");

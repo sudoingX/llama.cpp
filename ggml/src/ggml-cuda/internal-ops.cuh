@@ -48,3 +48,6 @@ bool ggml_cuda_internal_async_reads(const ggml_backend_cuda_context & ctx, const
 
 // before the backend waits for its stream: call the functions of the host calls of the stream, until it is idle
 void ggml_cuda_internal_async_serve(ggml_backend_cuda_context & ctx);
+// kopt (GGML_CUDA_KOPT_MISS_LATE=1): before the graph is allocated, move the nodes that do not need a layer's miss pass
+// (the shared expert) to before it, so that they run while the experts are copied
+void ggml_cuda_internal_cache_reorder(ggml_cgraph * cgraph);

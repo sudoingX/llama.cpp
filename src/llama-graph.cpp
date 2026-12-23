@@ -1,5 +1,7 @@
 #include "llama-graph.h"
 
+#include <typeinfo>
+
 #include "llama-impl.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
@@ -1668,9 +1670,24 @@ void llm_graph_result::reset() {
 }
 
 void llm_graph_result::set_inputs(const llama_ubatch * ubatch) {
-    for (auto & input : inputs) {
-        input->set_input(ubatch);
+    // experimental: LLAMA_INPUT_TIMING=1 logs every input that takes over 1 ms, and the total
+    static const bool input_timing = getenv("LLAMA_INPUT_TIMING") != nullptr;
+    if (!input_timing) {
+        for (auto & input : inputs) {
+            input->set_input(ubatch);
+        }
+        return;
     }
+    const int64_t t0 = ggml_time_us();
+    for (auto & input : inputs) {
+        const int64_t t1 = ggml_time_us();
+        input->set_input(ubatch);
+        const int64_t dt = ggml_time_us() - t1;
+        if (dt > 1000) {
+            LLAMA_LOG_WARN("%s: %s %.3f ms (%u tokens)\n", __func__, typeid(*input).name(), dt/1000.0, ubatch->n_tokens);
+        }
+    }
+    LLAMA_LOG_WARN("%s: all inputs %.3f ms (%u tokens)\n", __func__, (ggml_time_us() - t0)/1000.0, ubatch->n_tokens);
 }
 
 void llm_graph_result::set_outputs(const llm_graph_params & params) {

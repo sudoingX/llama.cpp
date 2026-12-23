@@ -91,6 +91,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
@@ -200,6 +201,86 @@ static bool ggml_cuda_register_host_enabled() {
 static bool ggml_cuda_fusion_disabled() {
     static const bool disabled = ggml_cuda_env_flag("GGML_CUDA_DISABLE_FUSION");
     return disabled;
+}
+
+// read-only instrumentation, off by default:
+//   GGML_CUDA_KOPT_GSTATS=1 counts the graph computes of each backend by path (eager, capture, replay) and node count
+//   GGML_CUDA_KOPT_TRACE=N prints the evaluated nodes (and the fused groups) of the first N distinct graphs
+static bool ggml_cuda_kopt_gstats_enabled() {
+    static const bool enabled = ggml_cuda_env_flag("GGML_CUDA_KOPT_GSTATS");
+    return enabled;
+}
+
+static int ggml_cuda_kopt_trace_limit() {
+    static const int limit = ggml_cuda_env_int("GGML_CUDA_KOPT_TRACE", 0);
+    return limit;
+}
+
+struct ggml_cuda_kopt_gstat_key {
+    const void * ctx;
+    int          n_nodes;
+    int          mode; // 0 eager, 1 capture, 2 replay
+    bool operator<(const ggml_cuda_kopt_gstat_key & o) const {
+        if (ctx != o.ctx) { return ctx < o.ctx; }
+        if (n_nodes != o.n_nodes) { return n_nodes < o.n_nodes; }
+        return mode < o.mode;
+    }
+};
+
+struct ggml_cuda_kopt_gstat_val {
+    int64_t n       = 0;
+    int64_t host_us = 0;
+};
+
+static std::mutex ggml_cuda_kopt_gstats_mutex;
+static std::map<ggml_cuda_kopt_gstat_key, ggml_cuda_kopt_gstat_val> ggml_cuda_kopt_gstats;
+static int64_t ggml_cuda_kopt_gstats_calls = 0;
+
+static void ggml_cuda_kopt_gstats_add(const void * ctx, int n_nodes, int mode, int64_t host_us) {
+    std::lock_guard<std::mutex> lock(ggml_cuda_kopt_gstats_mutex);
+    auto & v = ggml_cuda_kopt_gstats[{ ctx, n_nodes, mode }];
+    v.n++;
+    v.host_us += host_us;
+    if (++ggml_cuda_kopt_gstats_calls % 500 == 0) {
+        static const char * names[] = { "eager", "capture", "replay" };
+        fprintf(stderr, "kopt_gstats after %lld computes:", (long long) ggml_cuda_kopt_gstats_calls);
+        for (const auto & [k, val] : ggml_cuda_kopt_gstats) {
+            fprintf(stderr, " [ctx %p nodes %d %s n=%lld host_us_avg=%.1f]", k.ctx, k.n_nodes, names[k.mode],
+                    (long long) val.n, val.n ? (double) val.host_us / val.n : 0.0);
+        }
+        fprintf(stderr, "\n");
+    }
+}
+
+// true once per distinct (ctx, first node, node count), up to the GGML_CUDA_KOPT_TRACE limit
+static bool ggml_cuda_kopt_trace_begin(const void * ctx, const ggml_cgraph * cgraph) {
+    const int limit = ggml_cuda_kopt_trace_limit();
+    if (limit <= 0) {
+        return false;
+    }
+    static std::mutex mutex;
+    static std::vector<std::tuple<const void *, const void *, int>> seen;
+    std::lock_guard<std::mutex> lock(mutex);
+    const auto key = std::make_tuple(ctx, (const void *) cgraph->nodes[0], cgraph->n_nodes);
+    if ((int) seen.size() >= limit || std::find(seen.begin(), seen.end(), key) != seen.end()) {
+        return false;
+    }
+    seen.push_back(key);
+    fprintf(stderr, "kopt_trace begin ctx %p n_nodes %d first %s\n", ctx, cgraph->n_nodes, cgraph->nodes[0]->name);
+    return true;
+}
+
+static void ggml_cuda_kopt_trace_node(const ggml_cgraph * cgraph, int i, int n_fused) {
+    const ggml_tensor * t = cgraph->nodes[i];
+    fprintf(stderr, "kopt_trace %4d %-14s %-28s %-5s [%lld,%lld,%lld,%lld]", i, ggml_op_desc(t), t->name, ggml_type_name(t->type),
+            (long long) t->ne[0], (long long) t->ne[1], (long long) t->ne[2], (long long) t->ne[3]);
+    if (n_fused > 0) {
+        fprintf(stderr, " FUSED+%d:", n_fused);
+        for (int j = i + 1; j <= i + n_fused; ++j) {
+            fprintf(stderr, " %s(%s)", ggml_op_desc(cgraph->nodes[j]), cgraph->nodes[j]->name);
+        }
+    }
+    fprintf(stderr, "\n");
 }
 
 static bool ggml_cuda_p2p_enabled() {
@@ -882,6 +963,21 @@ struct ggml_cuda_pool_debug : public ggml_cuda_pool {
     }
 };
 
+// kopt: GGML_CUDA_POOL_RESERVE_MIB=N maps N MiB in the first stream's pool when the pool is made (the first
+// graph that needs scratch, the warmup at load) by one alloc + free: the VMM pool never unmaps, so its size is fixed
+// from load on and a run that needs more than the card has fails at load, not deep into a prompt. Each backend
+// context (each llama_context) has its own pool. Unset or 0 = stock (the pool grows on demand).
+static void ggml_cuda_kopt_pool_reserve(ggml_cuda_pool & pool, int device, int stream_no) {
+    static const int mib = ggml_cuda_env_int("GGML_CUDA_POOL_RESERVE_MIB", 0);
+    if (mib <= 0 || stream_no != 0) {
+        return;
+    }
+    size_t actual = 0;
+    void * ptr = pool.alloc((size_t) mib << 20, &actual);
+    pool.free(ptr, actual);
+    GGML_LOG_INFO("%s: kopt pool reserve: %d MiB mapped in the pool of device %d\n", __func__, mib, device);
+}
+
 std::unique_ptr<ggml_cuda_pool> ggml_backend_cuda_context::new_pool_for_device(ggml_backend_cuda_context & ctx,
                                                                                int                         device,
                                                                                [[maybe_unused]] int        stream_no) {
@@ -890,10 +986,14 @@ std::unique_ptr<ggml_cuda_pool> ggml_backend_cuda_context::new_pool_for_device(g
     }
 #if defined(GGML_USE_VMM)
     if (ggml_cuda_info().devices[device].vmm) {
-        return std::unique_ptr<ggml_cuda_pool>(new ggml_cuda_pool_vmm(device));
+        std::unique_ptr<ggml_cuda_pool> pool(new ggml_cuda_pool_vmm(device));
+        ggml_cuda_kopt_pool_reserve(*pool, device, stream_no);
+        return pool;
     }
 #endif // defined(GGML_USE_VMM)
-    return std::unique_ptr<ggml_cuda_pool>(new ggml_cuda_pool_leg(ctx, device));
+    std::unique_ptr<ggml_cuda_pool> pool(new ggml_cuda_pool_leg(ctx, device));
+    ggml_cuda_kopt_pool_reserve(*pool, device, stream_no);
+    return pool;
 }
 
 ggml_backend_cuda_context::ggml_backend_cuda_context(int device) :
@@ -2535,8 +2635,32 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
     return use_cuda_graph;
 }
 
+// GGML_CUDA_KOPT_GRAPH_KEY=1: one cached CUDA graph per graph shape. A llama context rebuilds every ubatch shape
+// into the same graph memory, so the first node alone gives the same key to the MTP catch-up batch and the 1-token
+// draft (or verify batches of different sizes): each switch then fails the property check, resets the warmup and runs
+// the graph eagerly. Mixing the node count and the shapes of the first and the last node into the key keeps one
+// executable per shape. The property check still compares every node, so a key collision only costs a capture.
+static bool ggml_cuda_kopt_graph_key_enabled() {
+    static const bool enabled = ggml_cuda_env_flag("GGML_CUDA_KOPT_GRAPH_KEY");
+    return enabled;
+}
+
 static const void * ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
-    return cgraph->nodes[0];
+    if (!ggml_cuda_kopt_graph_key_enabled()) {
+        return cgraph->nodes[0];
+    }
+    const ggml_tensor * first = cgraph->nodes[0];
+    const ggml_tensor * last  = cgraph->nodes[cgraph->n_nodes - 1];
+    uint64_t h = (uint64_t) (uintptr_t) first;
+    const auto mix = [&h](uint64_t v) {
+        h ^= v + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
+    };
+    mix((uint64_t) cgraph->n_nodes);
+    for (int d = 0; d < GGML_MAX_DIMS; ++d) {
+        mix((uint64_t) first->ne[d]);
+        mix((uint64_t) last->ne[d]);
+    }
+    return (const void *) (uintptr_t) h;
 }
 
 static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph) {
@@ -2665,6 +2789,17 @@ static int ggml_cuda_graph_chunk_size() {
     return chunk_size;
 }
 
+// GGML_CUDA_KOPT_CHUNK_RAMP=N: the first chunk of a ggml graph has N nodes, the next ones 2N, 4N, ... up to the chunk size.
+// The GPU starts a CUDA graph only when cudaGraphLaunch returns (~0.8 us of CPU per kernel node), so a short first chunk lets it
+// start while the host launches the rest. Same kernels in the same order.
+static int ggml_cuda_kopt_chunk_ramp() {
+    static const int ramp = [] {
+        const char * env = getenv("GGML_CUDA_KOPT_CHUNK_RAMP");
+        return env != nullptr ? std::max(0, atoi(env)) : 0;
+    }();
+    return ramp;
+}
+
 // end the capture of chunk `idx`, update or create its executable and launch it
 static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, ggml_cuda_graph * graph, size_t idx) {
     cudaGraph_t cuda_graph = nullptr;
@@ -2703,7 +2838,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 #ifdef USE_CUDA_GRAPH
     ggml_cuda_graph * graph      = use_cuda_graph ? cuda_ctx->cuda_graph(graph_key) : nullptr;
     const int         chunk_size = ggml_cuda_graph_chunk_size();
-    int               chunk_end  = chunk_size;
+    const int         chunk_ramp = ggml_cuda_kopt_chunk_ramp();
+    int               chunk_cur  = chunk_ramp > 0 && chunk_size > 0 ? std::min(chunk_ramp, chunk_size) : chunk_size;
+    int               chunk_end  = chunk_cur;
     size_t            n_chunks   = 0;
 #endif // USE_CUDA_GRAPH
 
@@ -2794,6 +2931,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 stream_ctx.concurrent_events.clear();
             }
 
+            const bool kopt_trace = ggml_cuda_kopt_trace_begin(cuda_ctx, cgraph);
             for (int i = 0; i < cgraph->n_nodes; i++) {
                 ggml_tensor * node = cgraph->nodes[i];
 #ifdef USE_CUDA_GRAPH
@@ -2802,7 +2940,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 if (use_cuda_graph && chunk_size > 0 && i >= chunk_end && !is_concurrent_event_active && !ggml_cuda_internal_async_open(*cuda_ctx)) {
                     ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++);
                     CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
-                    chunk_end = i + chunk_size;
+                    chunk_cur = std::min(2*chunk_cur, chunk_size);
+                    chunk_end = i + chunk_cur;
                 }
 #endif // USE_CUDA_GRAPH
                 if (is_concurrent_event_active) {
@@ -2848,6 +2987,10 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 ggml_cuda_internal_async_join(*cuda_ctx, node);
 
                 int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+
+                if (kopt_trace) {
+                    ggml_cuda_kopt_trace_node(cgraph, i, nodes_to_skip);
+                }
 
                 // only the first node of a fused group can join
                 for (int j = i + 1; j <= i + nodes_to_skip; ++j) {
@@ -2946,6 +3089,7 @@ static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, co
 
 static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    const int64_t kopt_t0 = ggml_cuda_kopt_gstats_enabled() ? ggml_time_us() : 0;
 
     ggml_cuda_set_device(cuda_ctx->device);
 
@@ -2980,14 +3124,24 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
             } else {
                 // Post-warmup: normal CUDA graph operation
                 if (properties_changed) {
-                    // Properties changed - reset warmup, execute directly until stable again
-                    graph->warmup_complete = false;
-                    if (ggml_cuda_graph_debug_enabled()) {
-                        GGML_LOG_DEBUG("%s: CUDA graph warmup reset\n", __func__);
+                    // GGML_CUDA_KOPT_WARM1=N: a graph replayed at least N times since its last capture is captured again
+                    // right away instead of running eagerly first (llama rebuilds a decode graph every 256 KV cells, then keeps it)
+                    static const int kopt_warm1 = ggml_cuda_env_int("GGML_CUDA_KOPT_WARM1", 0);
+                    if (kopt_warm1 > 0 && graph->kopt_n_stable >= kopt_warm1) {
+                        use_cuda_graph = true;
+                        cuda_graph_update_required = true;
+                    } else {
+                        // Properties changed - reset warmup, execute directly until stable again
+                        graph->warmup_complete = false;
+                        if (ggml_cuda_graph_debug_enabled()) {
+                            GGML_LOG_DEBUG("%s: CUDA graph warmup reset\n", __func__);
+                        }
                     }
+                    graph->kopt_n_stable = 0;
                 } else {
                     use_cuda_graph = true;
                     cuda_graph_update_required = graph->instances.empty();
+                    graph->kopt_n_stable++;
                 }
             }
         }
@@ -3008,6 +3162,11 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 
     // [TAG_CONVERT_SCRATCH]
     cuda_ctx->convert_scratch_clear();
+
+    if (ggml_cuda_kopt_gstats_enabled()) {
+        ggml_cuda_kopt_gstats_add(cuda_ctx, cgraph->n_nodes, !use_cuda_graph ? 0 : cuda_graph_update_required ? 1 : 2,
+                ggml_time_us() - kopt_t0);
+    }
 
     return GGML_STATUS_SUCCESS;
 }
@@ -3046,6 +3205,7 @@ static bool ggml_cuda_graph_opt_enabled() {
 static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
 
+    ggml_cuda_internal_cache_reorder(cgraph); // kopt, off unless GGML_CUDA_KOPT_MISS_LATE=1
     if (!ggml_cuda_fusion_disabled()) {
         // add alloc deps for performance positive fusions. This may increase the overall compute buffer size.
         // TODO: consolidate fusion paths in graph_optimize and graph_compute

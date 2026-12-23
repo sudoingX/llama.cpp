@@ -10,6 +10,7 @@
 #include "mmvf.cuh"
 #include "mmvq.cuh"
 #include "mm-small-k.cuh"
+#include "kopt-smallk.cuh"
 
 #include <cctype>
 #include <cstring>
@@ -506,6 +507,10 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     }
     if (!use_mmq_few && ggml_cuda_should_use_mmvq(src0->type, cc, ne11)) {
         const bool fold = scale_fold && ggml_cuda_should_fuse_mul_mat_vec_q(dst);
+        // kopt: small-K MUL_MAT with all lanes busy, bitwise the MMVQ result (GGML_CUDA_KOPT_SMALLK=1)
+        if (!scale_fold && ggml_cuda_kopt_smallk_mul_mat(ctx, src0, src1, dst)) {
+            return false;
+        }
         ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, dst, fold ? &fusion : nullptr);
         return fold;
     }

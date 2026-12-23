@@ -5028,6 +5028,55 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     test_cases.emplace_back(new test_falcon(1));
     test_cases.emplace_back(new test_falcon(2));
 #endif
+
+    // kopt: the QSA decode selection at depth, a few rows of 1,025..16,384 pooled scores, top 512, with ties
+    // (GGML_CUDA_KOPT_TOPK takes up to 8,192 columns, the stock radix the rest)
+    for (int ncols : { 1025, 2112, 7744, 16384 }) {
+        for (int nrows : { 2, 5, 7 }) {
+            test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {ncols, nrows, 1, 1}, 512));
+            test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {ncols, nrows, 1, 1}, 512, true));
+        }
+    }
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {7744, 5, 1, 1}, 1));
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {7744, 5, 1, 1}, 7744));
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {7744, 5, 1, 1}, 7743, true));
+    // kopt: one row and 16,385..32,768 columns (k <= 64: GGML_CUDA_KOPT_TOPKV, above: the stock radix)
+    for (int k : { 1, 10, 40 }) {
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {32768, 1, 1, 1}, k));
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {32768, 1, 1, 1}, k, true));
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {20000, 1, 1, 1}, k));
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {24001, 3, 1, 1}, k, true));
+    }
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {32768, 2, 1, 1}, 512, true));
+    // kopt: TOPKV, the samplers' top-k over the vocab (chunks of 4,096 columns, k <= 64, <= 4,096 candidates)
+    for (int k : { 1, 10, 20, 64 }) {
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {248320, 1, 1, 1}, k));
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {248320, 1, 1, 1}, k, true));
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {32769, 3, 1, 1}, k, true));
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {262144, 2, 1, 1}, k));
+    }
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {40961, 1, 1, 1}, 64, true)); // a 1-column last chunk
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {262145, 1, 1, 1}, 64)); // too many candidates: stock radix
+    // kopt v3: the gate edges, 8,192 columns (TOPK / TOPK1, one row is the QSA top-k of a 1-token decode) and 8,193
+    for (int nrows : { 1, 5 }) {
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {8192, nrows, 1, 1}, 512, true));
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {7744, nrows, 1, 1}, 512));
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {8193, nrows, 1, 1}, 512, true));
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {8193, nrows, 1, 1}, 10, true));
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {8193, nrows, 1, 1}, 64));
+    }
+    // kopt: the QSA selection at 131K-1M context (n_pool = n_kv/4 = 32,768..262,144 columns, top 512), verify rows
+    // and prompt ubatches, with ties; GGML_CUDA_KOPT_TOPK_CHUNK_MIB chunks the radix rows, the sets must not change
+    for (int ncols : { 32768, 65536, 131072, 262144, 262145 }) {
+        for (int nrows : { 1, 6, 256 }) {
+            test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {ncols, nrows, 1, 1}, 512));
+            test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {ncols, nrows, 1, 1}, 512, true));
+        }
+    }
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {4097, 4096, 1, 1}, 512, true));
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {65536, 1024, 1, 1}, 512, true));
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {262144, 6, 1, 1}, 1));
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {131072, 64, 1, 1}, 512, true));
 }
 #ifdef _MSC_VER
 #pragma optimize("", on)
@@ -5291,5 +5340,22 @@ void add_perf_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     // 2/4-wide coverage
     for (int n : { 128, 256 }) {
         test_cases.emplace_back(new test_l2_norm(GGML_TYPE_F32, { n, 16, 16, 1 }, 1e-12f, false, false));
+    }
+
+    // kopt perf: the QSA decode top-k at depth, a 5-token verify
+    for (int kv : { 2112, 7744 }) {
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {kv, 5, 1, 1}, 512));
+    }
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {32768, 1, 1, 1}, 10));
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {248320, 1, 1, 1}, 10));
+    // kopt v3 perf: the gate edges (TOPK1 one row, TOPK at 8,192)
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {7744, 1, 1, 1}, 512));
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {8192, 5, 1, 1}, 512));
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {248320, 1, 1, 1}, 20));
+    // kopt perf: the QSA selection at 131K / 262K / 524K / 1M context: a 5-token verify (5 rows), a 256-token
+    // prompt ubatch, top 512 of n_kv/4 pools
+    for (int ncols : { 32768, 65536, 131072, 262144 }) {
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {ncols, 5, 1, 1}, 512));
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {ncols, 256, 1, 1}, 512));
     }
 }

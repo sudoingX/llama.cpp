@@ -158,6 +158,8 @@ struct llama_context {
     // if memory_context is provided, it will be applied first to the context's memory
     // ret contains the status of the graph computation
     // returns nullptr only if ret != GGML_STATUS_SUCCESS
+    int64_t gt_stat[7] = {0, 0, 0, 0, 0, 0, 0}; // experimental: LLAMA_GRAPH_TIMING
+
     llm_graph_result * process_ubatch(
                 const llama_ubatch & ubatch,
                     llm_graph_type   gtype,
@@ -333,7 +335,7 @@ private:
     llama_context * sched_shared_parent() const;
 
     // wait until the parent and the other children, which share the compute buffers, are done with them
-    void sched_sync_family();
+    void sched_sync_family(bool allow_device_wait = false);
 
     // ggml_backend_sched copy callback, copies only the experts used by MUL_MAT_ID and updates the MoE cache
     static bool sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data);
@@ -493,6 +495,28 @@ private:
 
     llm_graph_result * gf_res_prev_active = nullptr;
 
+    // experimental: LLAMA_MTP_TWO_SCHED=1 gives an MTP draft context a second scheduler, so the graph
+    // without outputs (the catch-up) and the graph with outputs (a draft step) both stay allocated, see process_ubatch()
+    ggml_backend_sched_ptr sched_alt;
+    llm_graph_result * sched_alt_owner = nullptr; // the graph allocated in sched_alt
+
+    // LLAMA_KOPT_WGRAPH=N: one graph per ubatch width and output flag, up to N of them allocated at once, each in its
+    // own scheduler that allocates in the same compute buffers (no extra memory), so a change of the verify width neither
+    // rebuilds the llama graph nor re-captures the CUDA graph of the other widths, see process_ubatch()
+    struct kw_slot {
+        uint32_t             key      = 0;
+        uint64_t             last_use = 0;
+        llm_graph_result_ptr res;
+    };
+    std::vector<kw_slot> kw_res;
+    std::vector<std::pair<ggml_backend_sched_ptr, llm_graph_result *>> kw_sched; // parked schedulers and the graph allocated in each
+    uint64_t kw_tick = 0;
+    int64_t  kw_stat[4] = {0, 0, 0, 0}; // ubatches, reused in place, reused from a parked scheduler, rebuilt
+
+    llm_graph_result * kw_get_res(uint32_t key);
+    int  kw_find_sched(const llm_graph_result * res) const;
+    void kw_invalidate();
+
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
 
@@ -521,6 +545,8 @@ private:
     ggml_backend_event_ptr  ev_h_nextn_written;
     ggml_backend_event_ptr  ev_h_nextn_read;
     bool ev_h_nextn_written_recorded = false;
+    uint64_t kopt_n_decode    = 0; // LLAMA_KOPT_EARLY_CATCHUP: decodes started, and the one that recorded ev_h_nextn_written
+    uint64_t kopt_ev_h_decode = 0;
     bool ev_h_nextn_read_recorded    = false;
 
     // keep copies of the per-sequence memory on the device

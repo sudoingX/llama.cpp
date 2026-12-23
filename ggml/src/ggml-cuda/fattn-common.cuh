@@ -432,8 +432,10 @@ static __device__ __forceinline__ void dequantize_V_q8_0(const void * GGML_CUDA_
 // Quantized K/V data is dequantized while it is loaded, the tile has the same layout as for FP16 data.
 // KV points to the first block of a row, stride_KV is the number of blocks per row and j_0 is the first value to load.
 // dequantize_KV writes ne values per call.
+// kopt (GGML_CUDA_KOPT_FA_ROWS_DEQ): use_swizzle writes the 16 byte chunks at the swizzled offsets of the MMA kernel's
+// K/V tiles, the same layout its f16 loaders produce.
 template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool KV_indirection,
-          typename T_src, typename T_dst, int ne, dequantize_V_t dequantize_KV>
+          typename T_src, typename T_dst, int ne, dequantize_V_t dequantize_KV, bool use_swizzle = false>
 struct flash_attn_load_tile_dequant {
     static __device__ __forceinline__ void load(
             const T_src * const __restrict__ KV, T_dst * const __restrict__ tile_KV, const int D2, const int stride_KV,
@@ -489,7 +491,12 @@ struct flash_attn_load_tile_dequant {
                             dequantize_KV(KV + i_KV*stride_KV, tmp + l*cpy_ne/cpy_nv, j_0 + k*cpy_nv + l);
                         }
                     }
-                    ggml_cuda_memcpy_1<cpy_nb>(tile_KV + i*stride_tile + k*cpy_ne, tmp);
+                    if constexpr (use_swizzle) {
+                        static_assert(std::is_same_v<T_dst, half2>, "swizzled dequant loads only for half2 tiles");
+                        ggml_cuda_memcpy_1<cpy_nb>(ggml_cuda_mma::swizzle<stride_tile>(tile_KV, i*stride_tile + k*cpy_ne, i), tmp);
+                    } else {
+                        ggml_cuda_memcpy_1<cpy_nb>(tile_KV + i*stride_tile + k*cpy_ne, tmp);
+                    }
                 }
             }
         };
@@ -512,6 +519,26 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
 template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool KV_indirection>
 struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, false, KV_indirection, false, block_q8_0, float> :
     flash_attn_load_tile_dequant<warp_size, nwarps, I, J, stride_tile, oob_check, KV_indirection, block_q8_0, float, 4, dequantize_V_q8_0<float, 4>> {};
+
+// kopt (GGML_CUDA_KOPT_FA_ROWS_DEQ): q4_0/q8_0 K/V read by the MMA kernel. Its multi-stage pipeline asks for cp.async loads
+// (use_cp_async), which cannot convert, so these load synchronously instead: every use of a tile still comes after the
+// __syncthreads that follows its load, so the tiles hold the same half values, in the same (swizzled) layout, as the
+// tiles that the f16 loaders read from the f16 copy made by to_fp16 / to_fp16_rows (both round d*q to half once).
+template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool KV_indirection, bool use_swizzle>
+struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, true, oob_check, false, KV_indirection, use_swizzle, block_q4_0, half2> :
+    flash_attn_load_tile_dequant<warp_size, nwarps, I, J, stride_tile, oob_check, KV_indirection, block_q4_0, half2, 4, dequantize_V_q4_0<half, 4>, use_swizzle> {};
+
+template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool KV_indirection>
+struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, false, KV_indirection, true, block_q4_0, half2> :
+    flash_attn_load_tile_dequant<warp_size, nwarps, I, J, stride_tile, oob_check, KV_indirection, block_q4_0, half2, 4, dequantize_V_q4_0<half, 4>, true> {};
+
+template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool KV_indirection, bool use_swizzle>
+struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, true, oob_check, false, KV_indirection, use_swizzle, block_q8_0, half2> :
+    flash_attn_load_tile_dequant<warp_size, nwarps, I, J, stride_tile, oob_check, KV_indirection, block_q8_0, half2, 8, dequantize_V_q8_0<half, 8>, use_swizzle> {};
+
+template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool KV_indirection>
+struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, false, KV_indirection, true, block_q8_0, half2> :
+    flash_attn_load_tile_dequant<warp_size, nwarps, I, J, stride_tile, oob_check, KV_indirection, block_q8_0, half2, 8, dequantize_V_q8_0<half, 8>, true> {};
 
 template <int warp_size, int nwarps, int I, int J, int stride_tile, bool use_cp_async, bool oob_check, bool use_sparse, bool KV_indirection, bool use_swizzle, typename T_src, typename T_dst>
 static __device__ __forceinline__ void flash_attn_load_tile(

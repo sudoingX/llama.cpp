@@ -12458,6 +12458,60 @@ static void ggml_compute_forward_internal_saxpy(
     }
 }
 
+// kopt: internal op "ggml_internal_lightning_indexer_lim": the lightning indexer (as
+// ggml_compute_forward_lightning_indexer) with each token's visible range of keys in place of the F16 mask:
+// src[3] is I32 [2, n_tokens, 1, ns]: first key, count; the mask value is 0 on the range and -inf elsewhere
+static void ggml_compute_forward_lightning_indexer_lim(const ggml_compute_params * params, ggml_tensor * dst) {
+    const ggml_tensor * q = dst->src[0];
+    const ggml_tensor * k = dst->src[1];
+    const ggml_tensor * w = dst->src[2];
+    const ggml_tensor * l = dst->src[3];
+
+    GGML_ASSERT(dst->type == GGML_TYPE_F32 && q->type == GGML_TYPE_F32 && w->type == GGML_TYPE_F32 && l->type == GGML_TYPE_I32);
+    GGML_ASSERT(q->nb[0] == sizeof(float) && k->nb[0] == ggml_type_size(k->type) && w->nb[0] == sizeof(float));
+    GGML_ASSERT(dst->nb[0] == sizeof(float) && l->nb[0] == sizeof(int32_t) && l->ne[0] >= 2);
+
+    const int64_t n_embd   = q->ne[0];
+    const int64_t n_head   = q->ne[1];
+    const int64_t n_tokens = q->ne[2];
+    const int64_t n_stream = q->ne[3];
+    const int64_t n_kv     = k->ne[2];
+
+    ggml_to_float_t const k_to_float = ggml_get_type_traits(k->type)->to_float;
+    GGML_ASSERT((k->type == GGML_TYPE_F32 || k_to_float) && "lightning indexer lim: unsupported K-type");
+
+    std::vector<float> k_f32(n_embd);
+
+    const int64_t dr  = (n_kv + params->nth - 1)/params->nth;
+    const int64_t ir0 = dr*params->ith;
+    const int64_t ir1 = std::min(ir0 + dr, n_kv);
+
+    for (int64_t s = 0; s < n_stream; ++s) {
+        for (int64_t t = 0; t < n_tokens; ++t) {
+            const float   *   w_row = (const float   *) ((const char *) w->data + t*w->nb[1] + s*w->nb[3]);
+            const int32_t *   l_row = (const int32_t *) ((const char *) l->data + t*l->nb[1] + (s % l->ne[3])*l->nb[3]);
+            float         * dst_row = (float         *) ((char       *) dst->data + t*dst->nb[1] + s*dst->nb[3]);
+            for (int64_t ik = ir0; ik < ir1; ++ik) {
+                const char * k_row = (const char *) k->data + ik*k->nb[2] + s*k->nb[3];
+                const float * kf = (const float *) k_row;
+                if (k_to_float) {
+                    k_to_float(k_row, k_f32.data(), n_embd);
+                    kf = k_f32.data();
+                }
+                float score = 0.0f;
+                for (int64_t h = 0; h < n_head; ++h) {
+                    float qk = 0.0f;
+                    const float * q_row = (const float *) ((const char *) q->data + h*q->nb[1] + t*q->nb[2] + s*q->nb[3]);
+                    ggml_vec_dot_f32((int) n_embd, &qk, 0, q_row, 0, kf, 0, 1);
+                    score += MAX(qk, 0.0f) * w_row[h];
+                }
+                const bool vis = ik >= l_row[0] && ik < (int64_t) l_row[0] + l_row[1];
+                dst_row[ik] = score + (vis ? 0.0f : -INFINITY);
+            }
+        }
+    }
+}
+
 typedef void (*ggml_internal_op_fun)(const ggml_compute_params * params, ggml_tensor * dst);
 
 static const struct {
@@ -12466,6 +12520,7 @@ static const struct {
 } ggml_internal_ops[] = {
     { "ggml_internal_saxpy",      ggml_compute_forward_internal_saxpy },
     { "ggml_internal_top_k_rows", ggml_compute_forward_top_k_rows     },
+    { "ggml_internal_lightning_indexer_lim", ggml_compute_forward_lightning_indexer_lim },
 };
 
 static ggml_internal_op_fun ggml_internal_op_find(const char * id) {

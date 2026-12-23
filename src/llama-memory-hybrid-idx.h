@@ -1,6 +1,7 @@
 #pragma once
 
 #include "llama-memory-hybrid.h"
+#include "ggml-cpp.h"
 
 #include <array>
 #include <limits>
@@ -121,6 +122,19 @@ public:
     const stale_pos_t & mem_idx_stale_get() const { return mem_idx_stale; }
     void mem_idx_stale_clear() { mem_idx_stale.fill(POS_CLEAN); }
 
+    // experimental: every pooled key is also written to a dense per-sequence store, row
+    // s*kpool_dense_n_rows + pool index, so a one-sequence ubatch reads its pooled keys contiguously instead of
+    // gathering them from rows kpool cells apart. A pool's row is valid once written and until the layout drops the
+    // pool, every regroup re-pools and so rewrites it. LLAMA_KPOOL_DENSE=0 turns it off.
+    ggml_tensor * get_kpool_dense(int32_t il) const;
+    bool    kpool_dense_on() const { return !kpool_dense_bufs.empty(); }
+    int64_t kpool_dense_row(llama_seq_id s, uint32_t pi) const;
+    int64_t kpool_dense_scratch() const { return (int64_t) kpool_dense_n_seq*kpool_dense_n_rows; }
+    void    kpool_dense_truncate(llama_seq_id s, size_t n_pools);
+    void    kpool_dense_mark(llama_seq_id s, uint32_t pi);
+    // every pool of s below n_pools is valid or re-pooled by this ubatch (is_new[pi] == gen)
+    bool    kpool_dense_ready(llama_seq_id s, uint32_t n_pools, const uint32_t * is_new, uint32_t gen);
+
 private:
     // forget seq_id (all of it if seq_id < 0) in every cache at once, so a failed restore cannot leave the caches out of step
     // seq_id < 0 drops the whole context, as the caches themselves do on a failed restore
@@ -134,6 +148,15 @@ private:
 
     // unique_ptr because kpool_layout is incomplete here
     std::unique_ptr<kpool_layout> kpool_lay;
+
+    // experimental: the dense pooled-key store, see get_kpool_dense
+    std::vector<ggml_tensor *>           kpool_dense; // by layer, nullptr without an indexer cache
+    std::vector<ggml_context_ptr>        kpool_dense_ctxs;
+    std::vector<ggml_backend_buffer_ptr> kpool_dense_bufs;
+    uint32_t kpool_dense_n_seq  = 0;
+    int64_t  kpool_dense_n_rows = 0; // rows per sequence
+    std::vector<std::vector<uint8_t>> kpool_dense_valid;
+    std::vector<uint32_t>             kpool_dense_prefix; // pools below this are all valid
 
     // seq_id < 0 stales every sequence, p0 < 0 stales the sequence from its first position
     void mem_idx_stale_set(llama_seq_id seq_id, llama_pos p0);
@@ -157,6 +180,8 @@ public:
         ggml_tensor * gather_key_gate(ggml_tensor * idxs) const;
         ggml_tensor * scatter_pooled(ggml_tensor * values, ggml_tensor * idxs) const;
         ggml_tensor * gather_pooled(ggml_tensor * idxs) const;
+        // experimental: n pooled rows starting at cell c0, stride cells apart, read in place
+        ggml_tensor * strided_pooled(int64_t c0, int64_t stride, int64_t n) const;
 
     private:
         friend class llama_memory_hybrid_idx_context;
@@ -212,13 +237,21 @@ public:
 
     // glm5-next and qwen4exp, complete pools of kpool cells per sequence, scored as whole pools.
     uint32_t get_n_kpool    () const; // Padded pool count, where the last pool is always unused.
+    // experimental: the cell of the first pooled row when the ubatch has one sequence whose pools
+    // sit kpool cells apart in position order, so the indexer can read them in place; -1 otherwise
+    int64_t  kpool_strided_c0(const llama_ubatch & ubatch) const;
+    // experimental: the first dense-store row to read this ubatch's pooled keys from, -1 to gather
+    int64_t  kpool_dense_row0() const;
+    bool     kpool_dense_on() const { return mem != nullptr && mem->kpool_dense_on(); }
+    ggml_tensor * get_kpool_dense(int32_t il) const { return mem != nullptr ? mem->get_kpool_dense(il) : nullptr; }
     uint32_t get_n_kpool_new() const; // Pools to re-pool this ubatch, padded to a stable bound, never below 1.
     kpool_access get_kpool_access(ggml_context * ctx, int32_t il, int64_t n_embd) const;
     // sel_mask (F32 [n_sel, 1, 1, n_tokens], can be null): 0 for the live selection slots, -inf for the dead ones
     // new_pool_pos (I32 [4*n_new]): M-RoPE position of each new pool's first member, for pooled keys rotated at pooling time
     void set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
                          ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
-                         const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr) const;
+                         const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr,
+                         ggml_tensor * new_pool_dense = nullptr) const; // I64 [n_new], dense-store rows
 
 private:
     llama_memory_hybrid_idx * mem = nullptr;

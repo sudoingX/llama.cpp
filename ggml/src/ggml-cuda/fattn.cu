@@ -748,9 +748,148 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_head_size(ggml_backend_cuda_
     }
 }
 
+// kopt (GGML_CUDA_KOPT_FA_ROWS_DEQ): the QSA prompt graphs read K/V through kv_rows with the
+// MMA kernel, which took f16 K/V, so a q4_0/q8_0 cache paid an f16 copy of one layer's whole K and V view in the compute buffer
+// (2 KiB per cell: 2,048 MiB at a 1M window) and, for q4_0, a conversion of the whole view per layer and ubatch.
+// =1: q4_0/q8_0 instances of the same MMA kernel (D 256, 8 queries x GQA 8 per tile, the only shape the QSA lists use) load the
+//     listed rows and convert them to half on the way into shared memory: the same half values (d*q rounded once, as in
+//     to_fp16 / to_fp16_rows), the same tiles, the same launch, so the same output bits; no f16 extra in the compute buffer.
+// =2: check mode, keeps the f16 extra, runs the stock path into dst and the new one into a scratch copy, counts differing words.
+static int ggml_cuda_kopt_fa_rows_deq() {
+    static const int v = [] {
+        const char * e = getenv("GGML_CUDA_KOPT_FA_ROWS_DEQ");
+        const int r = e ? atoi(e) : 0;
+        if (r != 0) {
+            GGML_LOG_WARN("%s: GGML_CUDA_KOPT_FA_ROWS_DEQ=%d (q4_0/q8_0 K/V read in place by the MMA kernel for kv_rows%s)\n",
+                    __func__, r, r == 2 ? ", check mode" : "");
+        }
+        return r;
+    }();
+    return v;
+}
+
+static bool ggml_cuda_kopt_fa_rows_deq_applies(const int cc, const ggml_tensor * dst) {
+    if (ggml_cuda_kopt_fa_rows_deq() == 0) {
+        return false;
+    }
+    const ggml_tensor * Q       = dst->src[0];
+    const ggml_tensor * K       = dst->src[1];
+    const ggml_tensor * V       = dst->src[2];
+    const ggml_tensor * kv_rows = dst->src[5];
+
+    if (kv_rows == nullptr || K->type != V->type || V == K || (V->view_src && V->view_src == K->view_src && V->view_offs == K->view_offs)) {
+        return false;
+    }
+    bool compiled = false;
+#if defined(GGML_CUDA_FA_Q4_0_Q4_0) && GGML_CUDA_FA_Q4_0_Q4_0
+    compiled = compiled || K->type == GGML_TYPE_Q4_0;
+#endif
+#if defined(GGML_CUDA_FA_Q8_0_Q8_0) && GGML_CUDA_FA_Q8_0_Q8_0
+    compiled = compiled || K->type == GGML_TYPE_Q8_0;
+#endif
+    if (!compiled || !GGML_CUDA_CC_IS_NVIDIA(cc) || !turing_mma_available(cc) || ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_TURING) {
+        return false;
+    }
+    // the instantiated tile: D 256, ncols2 8 (GQA 8), ncols1 8 (switch_ncols1 picks it for more than 4 queries per list)
+    if (Q->ne[0] != 256 || V->ne[0] != 256 || Q->ne[1] <= 4 || ggml_is_quantized(Q->type)) {
+        return false;
+    }
+    // whole blocks per row and per head, rows of all heads side by side (the cache layout)
+    const size_t ts = ggml_type_size(K->type);
+    if (K->nb[1] % ts != 0 || K->nb[2] % ts != 0 || V->nb[1] % ts != 0 || V->nb[2] % ts != 0) {
+        return false;
+    }
+    // the multi-stage kernel copies whole 16 B chunks of a row with cp.async: rows and heads must start on 16 B
+    for (const ggml_tensor * t : {K, V}) {
+        if ((uintptr_t) t->data % 16 != 0 || t->nb[1] % 16 != 0 || t->nb[2] % 16 != 0 || t->nb[3] % 16 != 0) {
+            return false;
+        }
+    }
+    return ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(cc, dst) == 8;
+}
+
+static void ggml_cuda_kopt_fa_rows_deq_run(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    switch (dst->src[1]->type) {
+#if defined(GGML_CUDA_FA_Q4_0_Q4_0) && GGML_CUDA_FA_Q4_0_Q4_0
+        case GGML_TYPE_Q4_0:
+            ggml_cuda_flash_attn_ext_mma_f16_case<256, 256, 8, 8, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0>(ctx, dst);
+            return;
+#endif
+#if defined(GGML_CUDA_FA_Q8_0_Q8_0) && GGML_CUDA_FA_Q8_0_Q8_0
+        case GGML_TYPE_Q8_0:
+            ggml_cuda_flash_attn_ext_mma_f16_case<256, 256, 8, 8, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(ctx, dst);
+            return;
+#endif
+        default:
+            break;
+    }
+    GGML_ABORT("fatal error");
+}
+
+static __global__ void k_kopt_fa_rows_deq_count_diff(const uint32_t * a, const uint32_t * b, const int64_t n, unsigned long long * count) {
+    const int64_t i = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
+    if (i < n && a[i] != b[i]) {
+        atomicAdd(count, 1ull);
+    }
+}
+
+// check mode: the stock path writes dst, the in-place path a scratch copy, then the two are compared word for word
+static void ggml_cuda_kopt_fa_rows_deq_check(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    ggml_cuda_flash_attn_ext_mma_f16_switch_head_size<GGML_TYPE_F16, GGML_TYPE_F16>(ctx, dst);
+
+    cudaStream_t stream = ctx.stream();
+    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+    CUDA_CHECK(cudaStreamIsCapturing(stream, &capture));
+    if (capture != cudaStreamCaptureStatusNone) {
+        return; // no host round trip inside a CUDA graph capture
+    }
+
+    const size_t  nbytes = ggml_nbytes(dst);
+    const int64_t nwords = nbytes/sizeof(uint32_t);
+    ggml_cuda_pool_alloc<char> tmp(ctx.pool(), GGML_PAD(nbytes, 16) + sizeof(unsigned long long));
+    unsigned long long * d_count = (unsigned long long *) (tmp.ptr + GGML_PAD(nbytes, 16));
+
+    void * data = dst->data;
+    dst->data = tmp.ptr;
+    ggml_cuda_kopt_fa_rows_deq_run(ctx, dst);
+    dst->data = data;
+
+    CUDA_CHECK(cudaMemsetAsync(d_count, 0, sizeof(unsigned long long), stream));
+    k_kopt_fa_rows_deq_count_diff<<<(nwords + 255)/256, 256, 0, stream>>>((const uint32_t *) data, (const uint32_t *) tmp.ptr, nwords, d_count);
+    CUDA_CHECK(cudaGetLastError());
+    unsigned long long h_count = 0;
+    CUDA_CHECK(cudaMemcpyAsync(&h_count, d_count, sizeof(h_count), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+
+    static int64_t n_calls = 0;
+    static int64_t n_calls_diff = 0;
+    static unsigned long long n_words_diff = 0;
+    n_calls++;
+    n_calls_diff += h_count != 0;
+    n_words_diff += h_count;
+    if (n_calls <= 16 || h_count != 0 || n_calls % 500 == 0) {
+        const ggml_tensor * K = dst->src[1];
+        const ggml_tensor * kv_rows = dst->src[5];
+        GGML_LOG_WARN("kopt FA_ROWS_DEQ check: call %lld, %s K/V, cache rows %lld, lists %lld x %lld rows, q %lld per list: "
+                "%llu of %lld output words differ (calls with a difference %lld, differing words %llu)\n",
+                (long long) n_calls, ggml_type_name(K->type), (long long) K->ne[1], (long long) kv_rows->ne[1], (long long) kv_rows->ne[0],
+                (long long) dst->src[0]->ne[1], h_count, (long long) nwords, (long long) n_calls_diff, n_words_diff);
+    }
+}
+
 static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
+
+    // kopt: GGML_CUDA_KOPT_FA_ROWS_DEQ, see ggml_cuda_kopt_fa_rows_deq
+    if (ggml_cuda_kopt_fa_rows_deq_applies(ggml_cuda_info().devices[ggml_cuda_get_device()].cc, dst)) {
+        if (ggml_cuda_kopt_fa_rows_deq() == 2) {
+            ggml_cuda_kopt_fa_rows_deq_check(ctx, dst);
+        } else {
+            ggml_cuda_kopt_fa_rows_deq_run(ctx, dst);
+        }
+        return;
+    }
 
     if constexpr (GGML_CUDA_FA_F16_F16) {
         if (K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16) {
@@ -1203,8 +1342,9 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
             need_f16_V = need_f16_K;
             break;
         case BEST_FATTN_KERNEL_MMA_F16:
-            need_f16_K = true;
-            need_f16_V = true;
+            // kopt: GGML_CUDA_KOPT_FA_ROWS_DEQ=1 reads q4_0/q8_0 K/V in place, no f16 copy (=2, the check mode, keeps it)
+            need_f16_K = !(ggml_cuda_kopt_fa_rows_deq() == 1 && ggml_cuda_kopt_fa_rows_deq_applies(ggml_cuda_info().devices[device].cc, dst));
+            need_f16_V = need_f16_K;
             break;
         case BEST_FATTN_KERNEL_VEC: {
             const bool f16_fallback = ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) == nullptr;
